@@ -110,6 +110,12 @@ message Manifest {
   string description = 26;
   ObjectRef banner = 27;
   ObjectRef cover = 28;
+  // Префиксы имён классов, которые сторож доверяет даже с CodeSource вне
+  // манифеста: классы jar-in-jar, чьи вложенные jar не совпадают с F-списком
+  // на части платформ (нестандартный jar-handler). Префикс — имя пакета с
+  // точкой ("org.sqlite."), совпадение по началу имени класса. Доверяет
+  // только классам с файловым CodeSource; память/натива это не спасает.
+  repeated string guard_trusted_classes = 29;
 }
 
 message MirrorList {

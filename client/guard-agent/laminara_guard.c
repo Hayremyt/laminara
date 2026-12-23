@@ -109,6 +109,21 @@ static void guard_unlock(void) { pthread_mutex_unlock(&GUARD_SEND_LOCK); }
 static char **TRUSTED_FILES = NULL;
 static int TRUSTED_COUNT = 0;
 static int TRUSTED_CAP = 0;
+/* --- имена jar-in-jar из манифестных модов: класс с CodeSource на файл
+ * с таким именем доверяется, даже если файл распакован вне сборки
+ * (NeoForge на части платформ извлекает вложенные jar во временную папку,
+ * и локация не совпадает с F-списком по хвосту). Память/натива это не
+ * спасает: локация обязана быть файловой. --- */
+static char **NESTED_JARS = NULL;
+static int NESTED_COUNT = 0;
+static int NESTED_CAP = 0;
+/* --- страховочные доверенные классы из манифеста (guardTrustedClasses):
+ * префиксы имён классов, доверяемые при файловом CodeSource вне F-списка.
+ * ЗАПАСНОЙ ВАРИАНТ: платформенные кейсы чинятся кодом (нормализация
+ * локаций, jar-in-jar), поле — чтобы не ждать пересборку лаунчера. --- */
+static char **TRUSTED_CLASSES = NULL;
+static int TRUSTED_CLASSES_COUNT = 0;
+static int TRUSTED_CLASSES_CAP = 0;
 #ifdef _WIN32
 static CRITICAL_SECTION TRUSTED_LOCK;
 #else
@@ -153,6 +168,69 @@ static void guard_trusted_add(const char *path) {
 #endif
 }
 
+/* Добавить имя jar-in-jar в список доверенных (команда "J <имя>"). */
+static void guard_nested_add(const char *name) {    size_t len = strlen(name);
+    char *copy = malloc(len + 1);
+    if (copy == NULL) return;
+    for (size_t i = 0; i < len; i++) {
+        char c = name[i];
+        copy[i] = (c == '/' || c == '\\') ? '/' : (char) tolower((unsigned char) c);
+    }
+    copy[len] = '\0';
+#ifdef _WIN32
+    EnterCriticalSection(&TRUSTED_LOCK);
+#else
+    pthread_mutex_lock(&TRUSTED_LOCK);
+#endif
+    if (NESTED_COUNT == NESTED_CAP) {
+        int cap = NESTED_CAP ? NESTED_CAP * 2 : 16;
+        char **grown = realloc(NESTED_JARS, (size_t) cap * sizeof(char *));
+        if (grown != NULL) {
+            NESTED_JARS = grown;
+            NESTED_CAP = cap;
+        }
+    }
+    if (NESTED_COUNT < NESTED_CAP) NESTED_JARS[NESTED_COUNT++] = copy;
+    else free(copy);
+#ifdef _WIN32
+    LeaveCriticalSection(&TRUSTED_LOCK);
+#else
+    pthread_mutex_unlock(&TRUSTED_LOCK);
+#endif
+}
+
+/* Добавить страховочный префикс классов (команда "C <префикс>"). */
+static void guard_trusted_class_add(const char *prefix) {
+    size_t len = strlen(prefix);
+    char *copy = malloc(len + 1);
+    if (copy == NULL) return;
+    memcpy(copy, prefix, len);
+    copy[len] = '\0';
+#ifdef _WIN32
+    EnterCriticalSection(&TRUSTED_LOCK);
+#else
+    pthread_mutex_lock(&TRUSTED_LOCK);
+#endif
+    if (TRUSTED_CLASSES_COUNT == TRUSTED_CLASSES_CAP) {
+        int cap = TRUSTED_CLASSES_CAP ? TRUSTED_CLASSES_CAP * 2 : 8;
+        char **grown = realloc(TRUSTED_CLASSES, (size_t) cap * sizeof(char *));
+        if (grown != NULL) {
+            TRUSTED_CLASSES = grown;
+            TRUSTED_CLASSES_CAP = cap;
+        }
+    }
+    if (TRUSTED_CLASSES_COUNT < TRUSTED_CLASSES_CAP) {
+        TRUSTED_CLASSES[TRUSTED_CLASSES_COUNT++] = copy;
+    } else {
+        free(copy);
+    }
+#ifdef _WIN32
+    LeaveCriticalSection(&TRUSTED_LOCK);
+#else
+    pthread_mutex_unlock(&TRUSTED_LOCK);
+#endif
+}
+
 static int guard_trusted_contains(const char *path) {
     int found = 0;
 #ifdef _WIN32
@@ -162,6 +240,64 @@ static int guard_trusted_contains(const char *path) {
 #endif
     for (int i = 0; i < TRUSTED_COUNT && !found; i++) {
         if (strcmp(TRUSTED_FILES[i], path) == 0) found = 1;
+    }
+#ifdef _WIN32
+    LeaveCriticalSection(&TRUSTED_LOCK);
+#else
+    pthread_mutex_unlock(&TRUSTED_LOCK);
+#endif
+    return found;
+}
+
+/* basename пути (после последнего '/'), строка возвращается внутри buf */
+static const char *base_name(const char *path, char *buf, size_t buf_size) {
+    const char *slash = strrchr(path, '/');
+    if (slash == NULL) slash = strrchr(path, '\\');
+    const char *name = slash != NULL ? slash + 1 : path;
+    size_t len = strlen(name);
+    if (len >= buf_size) len = buf_size - 1;
+    memcpy(buf, name, len);
+    buf[len] = '\0';
+    return buf;
+}
+
+static int nested_jar_known(const char *path) {
+    char name[256];
+    base_name(path, name, sizeof(name));
+    int found = 0;
+#ifdef _WIN32
+    EnterCriticalSection(&TRUSTED_LOCK);
+#else
+    pthread_mutex_lock(&TRUSTED_LOCK);
+#endif
+    for (int i = 0; i < NESTED_COUNT && !found; i++) {
+        if (strcmp(NESTED_JARS[i], name) == 0) found = 1;
+    }
+#ifdef _WIN32
+    LeaveCriticalSection(&TRUSTED_LOCK);
+#else
+    pthread_mutex_unlock(&TRUSTED_LOCK);
+#endif
+    return found;
+}
+
+/* Имя класса под страховочным префиксом? (префикс "org.sqlite." совпадает
+ * с "org.sqlite.JDBC" и "org.sqlite.jdbc3.J"; точное совпадение тоже). */
+static int class_prefix_known(const char *name) {
+    if (name == NULL) return 0;
+    int found = 0;
+#ifdef _WIN32
+    EnterCriticalSection(&TRUSTED_LOCK);
+#else
+    pthread_mutex_lock(&TRUSTED_LOCK);
+#endif
+    for (int i = 0; i < TRUSTED_CLASSES_COUNT && !found; i++) {
+        const char *prefix = TRUSTED_CLASSES[i];
+        size_t plen = strlen(prefix);
+        if (strncmp(name, prefix, plen) == 0
+            && (name[plen] == '\0' || name[plen] == '.')) {
+            found = 1;
+        }
     }
 #ifdef _WIN32
     LeaveCriticalSection(&TRUSTED_LOCK);
@@ -316,6 +452,10 @@ static int guard_location_trusted(const char *loc) {
         size_t tl = strlen(TRUSTED_FILES[i]);
         if (n >= tl && strcmp(norm + (n - tl), TRUSTED_FILES[i]) == 0) return 1;
     }
+    /* Вложенный jar (jar-in-jar): часть платформ извлекает их во временную
+     * папку, и CodeSource не совпадает с F-списком по хвосту. Имя файла
+     * манифестного мода уникально — совпадение basename достаточно точно. */
+    if (nested_jar_known(norm)) return 1;
     return 0;
 }
 
@@ -356,6 +496,10 @@ static void guard_reader(void) {
                 buf[used] = '\0';
                 if (strncmp(buf, "F ", 2) == 0) {
                     guard_trusted_add(buf + 2);
+                } else if (strncmp(buf, "J ", 2) == 0) {
+                    guard_nested_add(buf + 2);
+                } else if (strncmp(buf, "C ", 2) == 0) {
+                    guard_trusted_class_add(buf + 2);
                 } else if (strncmp(buf, "GO", 2) == 0) {
                     CLASSPATH_RECEIVED = 1;
                 } else if (strncmp(buf, "MODE ", 5) == 0) {
@@ -632,6 +776,10 @@ guard_class_hook(jvmtiEnv *jvmti, JNIEnv *jni, jclass class_being_redefined,
                     size_t tl = strlen(TRUSTED_FILES[i]);
                     if (n >= tl && strcmp(norm + (n - tl), TRUSTED_FILES[i]) == 0) ok = 1;
                 }
+                /* Страховка из манифеста: класс под guardTrustedClasses
+                 * с файловым CodeSource — доверен (запасной вариант,
+                 * платформенные кейсы чинятся кодом). */
+                if (!ok && class_prefix_known(name)) ok = 1;
                 if (ok) {
                     (*GUARD_JVMTI)->SetTag(GUARD_JVMTI, loader, TAG_TRUSTED);
                 } else {

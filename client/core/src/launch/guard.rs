@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::error::CoreError;
-use crate::proto::core::v1::{FilePolicy, Hash, HashAlgo, ManifestFile, ObjectRef};
+use crate::proto::core::v1::{FilePolicy, Hash, HashAlgo, Manifest, ManifestFile, ObjectRef};
 
 /// Вшитый бинарь сторожа под текущую платформу.
 const GUARD_BINARY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/guard.bin"));
@@ -76,7 +76,11 @@ fn extract(profile_dir: &Path) -> Option<PathBuf> {
 
 /// Разложить сторожа, открыть слушатель репортов и вернуть данные для
 /// `-agentpath`. Игра стартует независимо от агента: сторож — надстройка.
-pub(crate) fn deploy(profile_dir: &Path, classpath_files: &[String]) -> Option<GuardAgent> {
+pub(crate) fn deploy(
+    profile_dir: &Path,
+    classpath_files: &[String],
+    manifest: Option<&Manifest>,
+) -> Option<GuardAgent> {
     let path = extract(profile_dir)?;
     let listener = match TcpListener::bind("127.0.0.1:0") {
         Ok(listener) => listener,
@@ -88,11 +92,61 @@ pub(crate) fn deploy(profile_dir: &Path, classpath_files: &[String]) -> Option<G
     let port = listener.local_addr().ok()?.port();
 
     let files = classpath_files.to_vec();
-    std::thread::spawn(move || serve(listener, files));
+    // Имена jar, вложенных в манифестные jar (jar-in-jar: JarJar/UnionFS).
+    // NeoForge на части платформ распаковывает вложенные jar во временную
+    // папку, и CodeSource классов из них указывает на файл вне манифеста
+    // (например sqlite-jdbc изнутри voxy). Агент доверяет локацию, если её
+    // имя файла есть в этом списке — имена уникальны в пределах сборки,
+    // а класс всё равно должен прийти с файловым CodeSource: память/натива
+    // это не спасает.
+    let nested = manifest
+        .map(|manifest| nested_jar_names(manifest, profile_dir))
+        .unwrap_or_default();
+    // Страховочный эшелон: префиксы имён классов из манифеста
+    // (laminara.settings.json → guardTrustedClasses). Только для классов
+    // с файловым CodeSource, который не совпал ни по хвосту, ни по
+    // jar-in-jar. НЕ замена код-фиксам: новый платформенный кейс чинится
+    // в коде, а поле — на случай «сейчас игроки не могут играть, а фикс
+    // только в следующем релизе лаунчера» (агент в exe — пересборка).
+    let trusted_classes = manifest
+        .map(|manifest| manifest.guard_trusted_classes.clone())
+        .unwrap_or_default();
+    std::thread::spawn(move || serve(listener, files, nested, trusted_classes));
     Some(GuardAgent { path, port })
 }
 
-fn serve(listener: TcpListener, files: Vec<String>) {
+/// Имена файлов всех jar-in-jar внутри манифестных jar (один уровень
+/// вложенности — как их обрабатывают JarJar/UnionFS у NeoForge/Fabric).
+/// Читается только центральный каталог zip: дёшево даже на сотне модов.
+fn nested_jar_names(manifest: &Manifest, profile_dir: &Path) -> Vec<String> {
+    let mut names = Vec::new();
+    for file in &manifest.files {
+        let path = file.path.clone();
+        if !path.ends_with(".jar") || !path.starts_with("mods/") {
+            continue; // jar-in-jar живут в модах
+        }
+        let full = profile_dir.join(&path);
+        let data = match std::fs::read(&full) {
+            Ok(data) => data,
+            Err(_) => continue,
+        };
+        if let Ok(cursor) = zip::read::ZipArchive::new(std::io::Cursor::new(&data[..])) {
+            for name in cursor.file_names() {
+                let Some(base) = name.rsplit('/').next() else {
+                    continue;
+                };
+                if base.ends_with(".jar") {
+                    names.push(base.to_string());
+                }
+            }
+        }
+    }
+    names.sort();
+    names.dedup();
+    names
+}
+
+fn serve(listener: TcpListener, files: Vec<String>, nested: Vec<String>, trusted_classes: Vec<String>) {
     // Агент ретраит подключение до 15 секунд: держим слушатель открытым.
     listener
         .set_nonblocking(true)
@@ -135,6 +189,19 @@ fn serve(listener: TcpListener, files: Vec<String>) {
 
     for file in &files {
         let _ = writeln!(writer, "F {file}");
+    }
+    // J <имя jar>: jar-in-jar из манифестных модов. Класс с CodeSource на
+    // файл с таким именем доверяется, даже если файл лежит вне сборки
+    // (распакованные вложенные jar у NeoForge на части платформ).
+    for name in &nested {
+        let _ = writeln!(writer, "J {name}");
+    }
+    // C <префикс>: страховочные доверенные классы из манифеста
+    // (guardTrustedClasses). Запасной вариант — см. docs/launcher/guard.mdx.
+    for prefix in &trusted_classes {
+        if !prefix.trim().is_empty() {
+            let _ = writeln!(writer, "C {}", prefix.trim());
+        }
     }
     let _ = writeln!(writer, "GO");
 

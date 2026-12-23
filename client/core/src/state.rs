@@ -409,28 +409,6 @@ impl Core {
         }
     }
 
-    fn release_fingerprint_path(&self) -> PathBuf {
-        self.paths.data_dir.join("launcher-release.fingerprint")
-    }
-
-    fn read_release_fingerprint(&self) -> Option<String> {
-        std::fs::read_to_string(self.release_fingerprint_path())
-            .ok()
-            .map(|text| text.trim().to_string())
-            .filter(|text| !text.is_empty())
-    }
-
-    fn write_release_fingerprint(&self, fingerprint: &str) {
-        let _ = std::fs::write(self.release_fingerprint_path(), fingerprint);
-    }
-
-    /// Хеш канонических байт подписанного релиза: меняется при каждой
-    /// публикации, даже под тем же номером версии — лаунчер сверяется
-    /// с ним, а не с номером.
-    fn release_fingerprint(response_release: &[u8]) -> String {
-        blake3::hash(response_release).to_hex().to_string()
-    }
-
     pub async fn check_update(
         &self,
         current_version: &str,
@@ -444,24 +422,8 @@ impl Core {
             &response.release,
             &response.signature,
         )?;
-        let fingerprint = Self::release_fingerprint(&response.release);
         if !update::is_newer(&release.version, current_version) {
-            if release.version != current_version {
-                // Опубликованная версия старее нашей — откат не предлагаем.
-                return Ok(None);
-            }
-            match self.read_release_fingerprint().as_deref() {
-                None => {
-                    // Первое знакомство с этой версией: запоминаем её хеш
-                    // как текущее состояние и ничего не предлагаем.
-                    self.write_release_fingerprint(&fingerprint);
-                    return Ok(None);
-                }
-                Some(seen) if seen == fingerprint => return Ok(None),
-                _ => {}
-            }
-            // Та же версия, но хеш другой: оператор перепёк байты —
-            // предлагаем переустановку.
+            return Ok(None);
         }
 
         let layout = update::detect();
@@ -517,11 +479,7 @@ impl Core {
             &response.release,
             &response.signature,
         )?;
-        let fingerprint = Self::release_fingerprint(&response.release);
-        let fresh = update::is_newer(&release.version, current_version)
-            || (release.version == current_version
-                && self.read_release_fingerprint().as_deref() != Some(&fingerprint));
-        if !fresh {
+        if !update::is_newer(&release.version, current_version) {
             return Err(CoreError::Launch("already up to date".into()));
         }
 
@@ -549,9 +507,6 @@ impl Core {
         // замены) — помощник ОС уберёт его сразу после выхода старого
         // процесса. На Unix его просто не возникает.
         update::swap::schedule_backup_removal(&layout);
-        // Запоминаем хеш релиза, который теперь стоит на диске: повторная
-        // публикация той же версии отличится от него и предложит обновление.
-        self.write_release_fingerprint(&fingerprint);
         let _ = std::fs::remove_dir_all(&staging);
         Ok(match handover {
             update::swap::UpdateHandover::HelperSpawned => None,
@@ -703,7 +658,7 @@ impl Core {
                 .iter()
                 .map(|f| f.path.clone())
                 .collect();
-            guard::deploy(&profile_dir, &trusted_files)
+            guard::deploy(&profile_dir, &trusted_files, Some(&manifest.manifest))
         } else {
             None
         };
