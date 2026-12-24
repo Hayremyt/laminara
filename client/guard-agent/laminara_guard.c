@@ -547,9 +547,16 @@ static int guard_location_trusted(const char *loc) {
         if (n >= tl && strcmp(norm + (n - tl), TRUSTED_FILES[i]) == 0) return 1;
     }
     /* Вложенный jar (jar-in-jar): часть платформ извлекает их во временную
-     * папку, и CodeSource не совпадает с F-списком по хвосту. Имя файла
-     * манифестного мода уникально — совпадение basename достаточно точно. */
-    if (nested_jar_known(norm)) return 1;
+     * папку с переименованием, и CodeSource не совпадает с F-списком по
+     * хвосту. Решает содержимое: blake3 против подписанных модов. Для fopen
+     * нужен абсолютный путь — norm после нормализации срезает ведущий слэш. */
+    char abspath[4096];
+    if (norm[0] == '/') {
+        snprintf(abspath, sizeof(abspath), "%s", norm);
+    } else {
+        snprintf(abspath, sizeof(abspath), "/%s", norm);
+    }
+    if (nested_jar_known(abspath)) return 1;
     return 0;
 }
 
@@ -878,6 +885,21 @@ guard_class_hook(jvmtiEnv *jvmti, JNIEnv *jni, jclass class_being_redefined,
                  * с файловым CodeSource — доверен (запасной вариант,
                  * платформенные кейсы чинятся кодом). */
                 if (!ok && class_prefix_known(name)) ok = 1;
+                /* Вложенный jar (JarJar): на macOS загрузчик извлекает их
+                 * во временный каталог с переименованием — путь не совпадёт
+                 * с F-списком по хвосту. Доверие решает СОДЕРЖИМОЕ:
+                 * blake3 файла против хешей вложенных jar подписанных
+                 * модов. Для fopen нужен АБСОЛЮТНЫЙ путь — norm после
+                 * нормализации срезает ведущий слэш, восстанавливаем. */
+                if (!ok) {
+                    char abspath[4096];
+                    if (norm[0] == '/') {
+                        snprintf(abspath, sizeof(abspath), "%s", norm);
+                    } else {
+                        snprintf(abspath, sizeof(abspath), "/%s", norm);
+                    }
+                    if (nested_jar_known(abspath)) ok = 1;
+                }
                 if (ok) {
                     (*GUARD_JVMTI)->SetTag(GUARD_JVMTI, loader, TAG_TRUSTED);
                 } else {
