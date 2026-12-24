@@ -358,8 +358,12 @@ static int class_prefix_known(const char *name) {
     for (int i = 0; i < TRUSTED_CLASSES_COUNT && !found; i++) {
         const char *prefix = TRUSTED_CLASSES[i];
         size_t plen = strlen(prefix);
-        if (strncmp(dotted, prefix, plen) == 0
-            && (dotted[plen] == '\0' || dotted[plen] == '.')) {
+        if (strncmp(dotted, prefix, plen) != 0) continue;
+        /* "org.sqlite." уже включает границу пакета — после него 'J' от
+         * "JDBC" легитимен. Префикс без точки на конце ("org.sqlite")
+         * обязан совпасть целиком или по границе сегмента, иначе
+         * "org.sqlitejoins" тоже пройдёт. */
+        if (prefix[plen - 1] == '.' || dotted[plen] == '\0' || dotted[plen] == '.') {
             found = 1;
         }
     }
@@ -480,6 +484,8 @@ static stack_verdict_t guard_stack_provenance(JNIEnv *jni, jvmtiEnv *jvmti,
  * исполнения JDK) доверен всегда. Возвращает 1 — доверенная. */
 static int guard_location_trusted(const char *loc) {
     const char *src = loc;
+    /* составные URL: jar:file:/...!/ — внутренний file: и есть файл */
+    if (strncmp(src, "jar:", 4) == 0) src += 4;
     if (strncmp(src, "union:", 6) == 0) src += 6;
     else if (strncmp(src, "bundle:", 7) == 0) src += 7;
     else if (strncmp(src, "file:", 5) == 0) src += 5;
