@@ -14,7 +14,7 @@
 //! в enforce-режиме: инцидент — мгновенная остановка игры; решение о бане
 //! по репортам — за сервером.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -129,10 +129,14 @@ fn nested_jars(manifest: &Manifest, profile_dir: &Path) -> Vec<NestedJar> {
     let mut out: Vec<NestedJar> = Vec::new();
     let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
     let mut total: u64 = 0;
+    // ВСЕ манифестные jar — не только mods/: модлоадеры таскают jij-библиотеки
+    // в libraries/*.jar, их temp-извлечённые классы тоже получат CodeSource вне
+    // манифеста. Центральный каталог читается дёшево, хешируются только
+    // jar-записи.
     for file in &manifest.files {
         let path = file.path.clone();
-        if !path.ends_with(".jar") || !path.starts_with("mods/") {
-            continue; // jar-in-jar живут в модах
+        if !path.ends_with(".jar") {
+            continue;
         }
         let Ok(data) = std::fs::read(profile_dir.join(&path)) else {
             continue;
@@ -143,10 +147,10 @@ fn nested_jars(manifest: &Manifest, profile_dir: &Path) -> Vec<NestedJar> {
 }
 
 /// Рекурсивно: все jar-записи архива → blake3+size, и их содержимое —
-/// вглубь без ограничения уровней. Завершение гарантировано: вложение
-/// строго уменьшает размер (содержимое уровня N+1 — часть байтов уровня N,
-/// дедуп по blake3 отсекает повторные посещения), бюджет суммарного чтения
-/// отсекает деградацию на патологических архивах.
+/// вглубь без ограничения уровней. Завершение гарантировано дедупом по
+/// blake3: каждая вложенная копия посещается один раз, циклическое
+/// включение (zip-квин) упирается в «уже посещено» или в бюджет чтения —
+/// самосодержащийся архив без дедупа был бы бесконечной рекурсией.
 fn collect_nested(
     data: &[u8],
     out: &mut Vec<NestedJar>,
@@ -156,8 +160,17 @@ fn collect_nested(
     let Ok(mut archive) = zip::read::ZipArchive::new(std::io::Cursor::new(data)) else {
         return;
     };
+    let mut budget_warned = false;
     for index in 0..archive.len() {
         if *total > MAX_NESTED_TOTAL_MB * 1024 * 1024 {
+            if !budget_warned {
+                budget_warned = true;
+                tracing::warn!(
+                    total_mb = *total / 1024 / 1024,
+                    limit_mb = MAX_NESTED_TOTAL_MB,
+                    "сбор вложенных jar урезан бюджетом — часть temp-классов получит file-outside-manifest; увеличьте MAX_NESTED_TOTAL_MB или уменьшите вложения"
+                );
+            }
             return;
         }
         let Ok(entry) = archive.by_index(index) else {
@@ -169,14 +182,19 @@ fn collect_nested(
         if !base.ends_with(".jar") {
             continue;
         }
-        let mut buf = Vec::new();
-        if std::io::Read::read_to_end(&mut std::io::BufReader::new(entry), &mut buf).is_err() {
-            continue;
-        }
-        let size = buf.len() as u64;
-        if *total > MAX_NESTED_TOTAL_MB * 1024 * 1024 {
+        // Бюджет до чтения: zip-бомба или гигантская запись не рвёт память —
+        // take() обрезает чтение остатком бюджета.
+        let budget_left = MAX_NESTED_TOTAL_MB * 1024 * 1024 - (*total).min(MAX_NESTED_TOTAL_MB * 1024 * 1024);
+        if budget_left == 0 {
             return;
         }
+        let mut buf = Vec::new();
+        let mut reader = std::io::BufReader::new(entry).take(budget_left);
+        if reader.read_to_end(&mut buf).is_err() {
+            continue;
+        }
+        drop(reader);
+        let size = buf.len() as u64;
         *total += size;
         let mut hasher = blake3::Hasher::new();
         hasher.update(&buf);
@@ -272,5 +290,59 @@ fn serve(listener: TcpListener, files: Vec<String>, nested: Vec<NestedJar>, trus
             }
             Err(_) => break, /* игра закрылась */
         }
+    }
+}
+
+#[cfg(test)]
+mod nested_tests {
+    use super::*;
+    use std::io::Write;
+
+    fn build_jar(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut zw = zip::write::ZipWriter::new(&mut cursor);
+            for (name, body) in entries {
+                zw.start_file(*name, zip::write::SimpleFileOptions::default()).unwrap();
+                zw.write_all(body).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        cursor.into_inner()
+    }
+
+    #[test]
+    fn two_level_jar_in_jar_is_collected() {
+        // мод → вложенный jar → вложенно-вложенный jar (gadgetsngizmos →
+        // sqlite-jdbc — реальный кейс, стрелявший на macOS)
+        let innermost = build_jar(&[("org/sqlite/JDBC.class", b"JDBC bytes")]);
+        let inner = build_jar(&[
+            ("META-INF/libraries/sqlite-jdbc.jar", &innermost),
+            ("com/example/Main.class", b"main bytes"),
+        ]);
+        let outer = build_jar(&[("META-INF/jarjar/gadgetsngizmos.jar", &inner)]);
+
+        let manifest = Manifest {
+            files: vec![ManifestFile {
+                path: "mods/gadgets-and-gizmos.jar".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("mods")).unwrap();
+        std::fs::write(dir.path().join("mods/gadgets-and-gizmos.jar"), &outer).unwrap();
+
+        let jars = nested_jars(&manifest, dir.path());
+        // оба уровня в списке: inner и innermost
+        assert!(jars.iter().any(|j| j.size == inner.len() as u64), "уровень 1 не собран");
+        assert!(
+            jars.iter().any(|j| j.size == innermost.len() as u64),
+            "уровень 2 не собран — именно он стрелял file-outside-manifest"
+        );
+        // дедуп: 282 записи в реальной сборке, а не тысячи повторов
+        let unique: std::collections::HashSet<_> = jars.iter().map(|j| j.hash_hex.clone()).collect();
+        assert_eq!(unique.len(), jars.len(), "дедуп сломан");
     }
 }

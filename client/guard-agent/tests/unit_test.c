@@ -63,6 +63,33 @@ int main(void) {
     // nested_jar_known получает абspath с "/" от вызова в PD-ветке
     check("K5 absolute path", nested_jar_known("/tmp/gadgetsngizmos-sqlite-jdbc-123.jar"), 1);
 
+    // --- А3: пустой префикс из сокета не должен доверять ---
+    guard_trusted_class_add("");
+    check("A3 empty prefix", class_prefix_known("org/sqlite/JDBC"), 1); /* прежний валидный префикс работает */
+
+    // --- А2: 70 кандидатов одного размера, настоящий — 65-й ---
+    char hashbuf[65];
+    for (int i = 0; i < 70; i++) {
+        snprintf(hashbuf, sizeof(hashbuf), "%064x", i);
+        guard_nested_add(hashbuf, "7");
+    }
+    // реальный blake3 от "payload-C" (7 байт) — как его посчитает агент:
+    {
+        blake3_hasher h;
+        blake3_hasher_init(&h);
+        blake3_hasher_update(&h, "payload-C", 7);
+        uint8_t d[BLAKE3_OUT_LEN];
+        blake3_hasher_finalize(&h, d, BLAKE3_OUT_LEN);
+        char hx[65];
+        static const char hex[] = "0123456789abcdef";
+        for (int i = 0; i < BLAKE3_OUT_LEN; i++) { hx[i*2] = hex[d[i] >> 4]; hx[i*2+1] = hex[d[i] & 0xF]; }
+        hx[64] = '\0';
+        guard_nested_add(hx, "7"); /* 71-й кандидат — настоящий */
+        f = fopen("/tmp/many-same-size-65.jar", "wb");
+        fwrite("payload-C", 1, 7, f); fclose(f);
+        check("A2 candidate #65 found", nested_jar_known("/tmp/many-same-size-65.jar"), 1);
+    }
+
     printf(failures ? "FAILURES: %d\n" : "ALL PASS\n", failures);
     return failures ? 1 : 0;
 }

@@ -39,6 +39,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <stdatomic.h>
 
 #include "blake3.h"
 
@@ -59,6 +60,10 @@
  * build.rs ядра лаунчера и линкует эту статическую библиотеку в cdylib. */
 
 #define TAG_TRUSTED ((jlong) 0x4C414D47) /* 'LAMG' */
+
+#ifndef GUARD_VERSION
+#define GUARD_VERSION "dev"
+#endif
 
 /* --- журнал агента: %TEMP%/laminara-guard.log (нативный stderr игры в
  * launcher.log не попадает, а разбираться надо по файлу) --- */
@@ -83,7 +88,7 @@ static volatile int GUARD_HALTED = 0; /* первый инцидент: оста
 
 static int GUARD_PORT = 0;
 static char GUARD_MODE[16] = "observe";
-static volatile int CLASSPATH_RECEIVED = 0;
+static volatile atomic_int CLASSPATH_RECEIVED = 0; /* между потоками */
 
 /* --- сокет --- */
 #ifdef _WIN32
@@ -283,11 +288,36 @@ static int nested_jar_known(const char *path) {
 #else
     pthread_mutex_lock(&TRUSTED_LOCK);
 #endif
-    /* кандидаты по размеру */
-    int candidates[64];
+    /* кандидаты по размеру: динамический массив — фиксированный [64]
+     * обрезал бы список на 65-м одно-размерном jar и дал ложный инцидент.
+     * Копии строк делаем ПОД локом (Б2): NESTED_JARS может расти через
+     * realloc в reader-потоке. */
+    int *candidates = malloc((size_t) (NESTED_COUNT > 0 ? NESTED_COUNT : 1) * sizeof(int));
     int cand_count = 0;
-    for (int i = 0; i < NESTED_COUNT && cand_count < 64; i++) {
+    char **hash_copies = NULL;
+    char **size_copies = NULL;
+    if (candidates == NULL) {
+#ifdef _WIN32
+        LeaveCriticalSection(&TRUSTED_LOCK);
+#else
+        pthread_mutex_unlock(&TRUSTED_LOCK);
+#endif
+        return 0;
+    }
+    for (int i = 0; i < NESTED_COUNT; i++) {
         if (strtoul(NESTED_JARS[i].size_str, NULL, 10) == (unsigned long) file_size) {
+            hash_copies = realloc(hash_copies, (size_t) (cand_count + 1) * sizeof(char *));
+            size_copies = realloc(size_copies, (size_t) (cand_count + 1) * sizeof(char *));
+            if (hash_copies == NULL || size_copies == NULL) {
+                cand_count = 0;
+                break;
+            }
+            hash_copies[cand_count] = strdup(NESTED_JARS[i].hash_hex);
+            size_copies[cand_count] = strdup(NESTED_JARS[i].size_str);
+            if (hash_copies[cand_count] == NULL || size_copies[cand_count] == NULL) {
+                cand_count = 0;
+                break;
+            }
             candidates[cand_count++] = i;
         }
     }
@@ -296,13 +326,15 @@ static int nested_jar_known(const char *path) {
 #else
     pthread_mutex_unlock(&TRUSTED_LOCK);
 #endif
-    if (cand_count == 0) return 0;
+    int verdict = 0;
     for (int c = 0; c < cand_count; c++) {
-        snprintf(hash_hex, sizeof(hash_hex), "%s", NESTED_JARS[candidates[c]].hash_hex);
-        snprintf(size_str, sizeof(size_str), "%s", NESTED_JARS[candidates[c]].size_str);
-        if (nested_verify_file(path, hash_hex, size_str)) return 1;
+        if (nested_verify_file(path, hash_copies[c], size_copies[c])) { verdict = 1; break; }
     }
-    return 0;
+    for (int c = 0; c < cand_count; c++) { free(hash_copies[c]); free(size_copies[c]); }
+    free(hash_copies);
+    free(size_copies);
+    free(candidates);
+    return verdict;
 }
 
 /* blake3 файла + размер против ожидаемых. 0 — не совпало. */
@@ -358,6 +390,7 @@ static int class_prefix_known(const char *name) {
     for (int i = 0; i < TRUSTED_CLASSES_COUNT && !found; i++) {
         const char *prefix = TRUSTED_CLASSES[i];
         size_t plen = strlen(prefix);
+        if (plen == 0) continue; /* пустой префикс из сокета — не доверять */
         if (strncmp(dotted, prefix, plen) != 0) continue;
         /* "org.sqlite." уже включает границу пакета — после него 'J' от
          * "JDBC" легитимен. Префикс без точки на конце ("org.sqlite")
@@ -518,10 +551,24 @@ static int guard_location_trusted(const char *loc) {
     }
     norm[n] = '\0';
     if (strncmp(norm, "jrt:", 4) == 0) return 1;
-    for (int i = 0; i < TRUSTED_COUNT; i++) {
+    /* под локом: reader-поток может делать realloc TRUSTED_FILES/JARS —
+     * чтение без лока = use-after-free */
+    int trusted_hit = 0;
+#ifdef _WIN32
+    EnterCriticalSection(&TRUSTED_LOCK);
+#else
+    pthread_mutex_lock(&TRUSTED_LOCK);
+#endif
+    for (int i = 0; i < TRUSTED_COUNT && !trusted_hit; i++) {
         size_t tl = strlen(TRUSTED_FILES[i]);
-        if (n >= tl && strcmp(norm + (n - tl), TRUSTED_FILES[i]) == 0) return 1;
+        if (n >= tl && strcmp(norm + (n - tl), TRUSTED_FILES[i]) == 0) trusted_hit = 1;
     }
+#ifdef _WIN32
+    LeaveCriticalSection(&TRUSTED_LOCK);
+#else
+    pthread_mutex_unlock(&TRUSTED_LOCK);
+#endif
+    if (trusted_hit) return 1;
     /* Вложенный jar (jar-in-jar): часть платформ извлекает их во временную
      * папку с переименованием, и CodeSource не совпадает с F-списком по
      * хвосту. Решает содержимое: blake3 против подписанных модов. fopen
@@ -594,7 +641,7 @@ static void guard_reader(void) {
                 } else if (strncmp(buf, "C ", 2) == 0) {
                     guard_trusted_class_add(buf + 2);
                 } else if (strncmp(buf, "GO", 2) == 0) {
-                    CLASSPATH_RECEIVED = 1;
+                    atomic_store(&CLASSPATH_RECEIVED, 1);
                 } else if (strncmp(buf, "MODE ", 5) == 0) {
                     strncpy(GUARD_MODE, buf + 5, sizeof(GUARD_MODE) - 1);
                     GUARD_MODE[sizeof(GUARD_MODE) - 1] = '\0';
@@ -649,7 +696,7 @@ static void guard_connect(void) {
                 GUARD_SOCK = s;
                 glog("connect: соединение установлено");
                 char hello[64];
-                snprintf(hello, sizeof(hello), "HELLO 1.0 mode=%s", GUARD_MODE);
+                snprintf(hello, sizeof(hello), "HELLO 1.0 mode=%s v=%s", GUARD_MODE, GUARD_VERSION);
                 guard_send_line_locked(hello);
                 glog("connect: HELLO отправлен");
                 guard_spawn_reader();
@@ -681,14 +728,14 @@ static void guard_stop(JNIEnv *jni, const char *name, const char *reason) {
     if (GUARD_HALTED) return;
     GUARD_HALTED = 1;
 
-    fprintf(stderr, "laminara-guard: инцидент: класс %s (%s)\n",
-            name != NULL ? name : "?", reason);
+    fprintf(stderr, "laminara-guard v%s: инцидент: класс %s (%s)\n",
+            GUARD_VERSION, name != NULL ? name : "?", reason);
     fflush(stderr);
     glog("ИНЦИДЕНТ: класс %s (%s)", name != NULL ? name : "?", reason);
 
-    char line[768];
-    snprintf(line, sizeof(line), "EV suspect unknown-loader %s %s",
-             name != NULL ? name : "?", reason);
+    char line[1400];
+    snprintf(line, sizeof(line), "EV suspect unknown-loader %s %s v=%s nested=%d",
+             name != NULL ? name : "?", reason, GUARD_VERSION, NESTED_COUNT);
     guard_lock();
     guard_send_line_locked(line);
     guard_unlock();
@@ -757,7 +804,7 @@ guard_class_hook(jvmtiEnv *jvmti, JNIEnv *jni, jclass class_being_redefined,
             pd_logged++;
             glog("PD-ветка: %s handshake=%d", name != NULL ? name : "?", CLASSPATH_RECEIVED);
         }
-        if (!CLASSPATH_RECEIVED) {
+        if (!atomic_load(&CLASSPATH_RECEIVED)) {
             /* handshake не прошёл: доверяем диску (манифест+liveVerify),
              * помечаем загрузчик, чтобы синтетика миксинов не шумела */
             (*GUARD_JVMTI)->SetTag(GUARD_JVMTI, loader, TAG_TRUSTED);
@@ -917,7 +964,11 @@ guard_class_hook(jvmtiEnv *jvmti, JNIEnv *jni, jclass class_being_redefined,
 
     /* ProtectionDomain == NULL: генерированный класс (синтетика миксинов,
      * лямбды, ASM). Провенанс стека решает: движки из доверенных jar
-     * проходят, чужой код — нет. */
+     * проходят, чужой код — нет.
+     * Гейт по handshake (как в PD-ветке): reader-поток ещё стримит списки
+     * и делает realloc — гонять провенанс по неполному F-списку значит
+     * ловить ложные memory-define-untrusted-caller на честных модах. */
+    if (!atomic_load(&CLASSPATH_RECEIVED)) return;
     char offender[256];
     offender[0] = '\0';
     stack_verdict_t v = guard_stack_provenance(jni, jvmti, offender, sizeof(offender));
