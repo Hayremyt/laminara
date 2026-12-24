@@ -259,6 +259,7 @@ func (b *Builder) BuildPlatform(ctx context.Context, sources Sources, settingsRo
 		VerifyExclusion:      settings.VerifyExclusion,
 		LiveVerify:           settings.LiveVerify,
 		GuardTrustedClasses:  settings.GuardTrustedClasses,
+		Guard:                guardProtoFrom(settings.Guard),
 		DirectoryHints:       directoryHints,
 		ServerAddress:        settings.ServerAddress,
 		Tagline:              settings.Tagline,
@@ -274,6 +275,22 @@ func (b *Builder) BuildPlatform(ctx context.Context, sources Sources, settingsRo
 		ClasspathExclude:     settings.ClasspathExclude,
 		MainClass:            settings.MainClass,
 	}, nil
+}
+
+// guardProtoFrom — GuardSpec настроек в proto. nil → nil (лаунчер возьмёт
+// свой дефолт); поля nil → не заданы в манифесте.
+func guardProtoFrom(spec *GuardSpec) *corev1.GuardSettings {
+	if spec == nil {
+		return nil
+	}
+	out := &corev1.GuardSettings{}
+	if spec.Agent != nil {
+		out.Agent = spec.Agent
+	}
+	if spec.DisableAttach != nil {
+		out.DisableAttach = spec.DisableAttach
+	}
+	return out
 }
 
 const (

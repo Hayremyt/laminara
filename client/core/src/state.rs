@@ -649,8 +649,20 @@ impl Core {
 
         // Сторож классов: список доверенных файлов — весь манифест
         // (mods/, libraries/, версии — всё, что подписано сервером).
-        // Внедрение агента отключается конфигом: guard.agent = false.
-        let guard_settings = self.config().guard.clone();
+        // Итоговые переключатели: сервер задаёт базу из манифеста
+        // (manifest.guard), локальный config.json может только СУЗИТЬ
+        // (выключить то, что сервер включил) — включение агентом у игрока
+        // требует его явного согласия в его же конфиге.
+        let server_guard = manifest.manifest.guard.as_ref();
+        let mut guard_settings = self.config().guard.clone();
+        if let Some(g) = server_guard {
+            if g.agent == Some(false) {
+                guard_settings.agent = false;
+            }
+            if g.disable_attach == Some(false) {
+                guard_settings.disable_attach = false;
+            }
+        }
         let guard = if guard_settings.agent {
             let trusted_files: Vec<String> = manifest
                 .manifest

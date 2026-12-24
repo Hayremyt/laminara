@@ -116,6 +116,18 @@ message Manifest {
   // точкой ("org.sqlite."), совпадение по началу имени класса. Доверяет
   // только классам с файловым CodeSource; память/натива это не спасает.
   repeated string guard_trusted_classes = 29;
+  // Серверные переключатели сторожа для этой сборки. Отсутствие поля =
+  // дефолт лаунчера (agent=true, disableAttach=true); false — выключить.
+  // Клиентский config.json может только сузить: локальный false сильнее
+  // серверного true.
+  GuardSettings guard = 30;
+}
+
+message GuardSettings {
+  // Внедрять сторожа (-agentpath) в игру. nil/absent — дефолт лаунчера.
+  optional bool agent = 1;
+  // Запрет attach-механизма JVM. nil/absent — дефолт лаунчера.
+  optional bool disable_attach = 2;
 }
 
 message MirrorList {

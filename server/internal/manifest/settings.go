@@ -33,14 +33,20 @@ var DefaultUserWritable = []string{
 }
 
 type Settings struct {
-	UserWritable     []string     `json:"userWritable"`
-	Enforced         []string     `json:"enforced"`
-	VerifyExclusion  []string     `json:"verifyExclusion"`
-	LiveVerify       []string     `json:"liveVerify"`
+	UserWritable    []string `json:"userWritable"`
+	Enforced        []string `json:"enforced"`
+	VerifyExclusion []string `json:"verifyExclusion"`
+	LiveVerify      []string `json:"liveVerify"`
 	// GuardTrustedClasses — страховочные префиксы имён классов для сторожа
 	// (см. settings_validate.go и docs/builds/settings.mdx). Запасной
 	// вариант: платформенные кейсы чинятся кодом агента.
 	GuardTrustedClasses []string `json:"guardTrustedClasses,omitempty"`
+	// Guard — переключатели сторожа: агент и attach-запрет по сборке.
+	// Лаунчер берёт значения из манифеста, но клиентский конфиг сильнее:
+	// локальный config.json может только СУЗИТЬ (выключить то, что сервер
+	// включил), расширять сервером нельзя — включённый у игрока агент
+	// должен требовать его явного согласия в его же конфиге.
+	Guard            *GuardSpec   `json:"guard,omitempty"`
 	ServerAddress    string       `json:"serverAddress"`
 	Tagline          string       `json:"tagline,omitempty"`
 	Description      string       `json:"description,omitempty"`
@@ -89,6 +95,14 @@ type MetaSpec struct {
 	Badge            string   `json:"badge,omitempty"`
 	Requires         []string `json:"requires,omitempty"`
 	IncompatibleWith []string `json:"incompatibleWith,omitempty"`
+}
+
+// GuardSpec — серверные переключатели сторожа для сборки. nil — дефолт
+// лаунчера (оба включены). Поля опциональны: nil-указатели наследуют
+// клиентский дефолт, заданные false — явное выключение.
+type GuardSpec struct {
+	Agent         *bool `json:"agent,omitempty"`
+	DisableAttach *bool `json:"disableAttach,omitempty"`
 }
 
 func UpdateSettings(root string, apply func(*Settings)) error {
