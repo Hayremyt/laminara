@@ -57,7 +57,7 @@
 
 ```
 launcher -> agent:  "MODE enforce", "F <файл>" (весь манифест),
-                    "J <stem> <blake3hex> <size>" (вложенные jar модов),
+                    "J <blake3hex> <size>" (вложенные jar модов),
                     "C <префикс>" (страховка из guardTrustedClasses),
                     "GO" — список передан
 agent -> launcher:  "HELLO 1.0", "EV suspect unknown-loader <класс> <причина>"
