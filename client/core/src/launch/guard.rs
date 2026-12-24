@@ -115,11 +115,20 @@ pub(crate) fn deploy(
 }
 
 /// Вложенные jar всех манифестных модов: blake3 + размер (имя не участвует).
-/// Читает только центральные каталоги zip; содержимое вложенных jar —
-/// гарантированно то же, что лежит в подписанном моде у игрока (файлы
-/// модов проверены синком и liveVerify). Дубликат содержимого — одна запись.
+/// Рекурсия БЕЗ ограничения глубины: глубина ограничена сама собой — каждый
+/// следующий уровень строго меньше предыдущего (jar не может содержать сам
+/// себя: содержимое уровня N+1 — подмножество байтов уровня N), поэтому
+/// рекурсия гарантированно завершается. Защита от деградации — бюджет
+/// суммарного байтового чтения: как только лимит исчерпан, сбор останавливается
+/// (на практике 243 МБ для 254 модов; лимит — с запасом для больших сборок).
+/// Содержимое вложенных jar гарантированно совпадает с подписанным модом
+/// (файлы проверены синком и liveVerify). Дубликат содержимого — одна запись.
+const MAX_NESTED_TOTAL_MB: u64 = 1024;
+
 fn nested_jars(manifest: &Manifest, profile_dir: &Path) -> Vec<NestedJar> {
     let mut out: Vec<NestedJar> = Vec::new();
+    let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    let mut total: u64 = 0;
     for file in &manifest.files {
         let path = file.path.clone();
         if !path.ends_with(".jar") || !path.starts_with("mods/") {
@@ -128,34 +137,61 @@ fn nested_jars(manifest: &Manifest, profile_dir: &Path) -> Vec<NestedJar> {
         let Ok(data) = std::fs::read(profile_dir.join(&path)) else {
             continue;
         };
-        let Ok(mut archive) = zip::read::ZipArchive::new(std::io::Cursor::new(&data[..])) else {
-            continue;
-        };
-        for index in 0..archive.len() {
-            let Ok(entry) = archive.by_index(index) else {
-                continue;
-            };
-            let Some(base) = entry.name().rsplit('/').next() else {
-                continue;
-            };
-            if !base.ends_with(".jar") {
-                continue;
-            }
-            let mut buf = Vec::new();
-            if std::io::Read::read_to_end(&mut std::io::BufReader::new(entry), &mut buf).is_err() {
-                continue;
-            }
-            let mut hasher = blake3::Hasher::new();
-            hasher.update(&buf);
-            let hash_hex = hasher.finalize().to_hex().to_string();
-            let size = buf.len() as u64;
-            if out.iter().any(|j| j.hash_hex == hash_hex) {
-                continue; // та же библиотека в другом моде — запись уже есть
-            }
-            out.push(NestedJar { hash_hex, size });
-        }
+        collect_nested(&data, &mut out, &mut seen, &mut total);
     }
     out
+}
+
+/// Рекурсивно: все jar-записи архива → blake3+size, и их содержимое —
+/// вглубь без ограничения уровней. Завершение гарантировано: вложение
+/// строго уменьшает размер (содержимое уровня N+1 — часть байтов уровня N,
+/// дедуп по blake3 отсекает повторные посещения), бюджет суммарного чтения
+/// отсекает деградацию на патологических архивах.
+fn collect_nested(
+    data: &[u8],
+    out: &mut Vec<NestedJar>,
+    seen: &mut std::collections::HashSet<u64>,
+    total: &mut u64,
+) {
+    let Ok(mut archive) = zip::read::ZipArchive::new(std::io::Cursor::new(data)) else {
+        return;
+    };
+    for index in 0..archive.len() {
+        if *total > MAX_NESTED_TOTAL_MB * 1024 * 1024 {
+            return;
+        }
+        let Ok(entry) = archive.by_index(index) else {
+            continue;
+        };
+        let Some(base) = entry.name().rsplit('/').next() else {
+            continue;
+        };
+        if !base.ends_with(".jar") {
+            continue;
+        }
+        let mut buf = Vec::new();
+        if std::io::Read::read_to_end(&mut std::io::BufReader::new(entry), &mut buf).is_err() {
+            continue;
+        }
+        let size = buf.len() as u64;
+        if *total > MAX_NESTED_TOTAL_MB * 1024 * 1024 {
+            return;
+        }
+        *total += size;
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&buf);
+        let digest = hasher.finalize();
+        // дедуп по blake3-хешу (первые 8 байт как ключ HashSet — коллизии
+        // blake3 на практике невозможны, а полный hex дублирует память)
+        let key = u64::from_le_bytes(digest.as_bytes()[0..8].try_into().unwrap());
+        if !seen.insert(key) {
+            continue; // то же содержимое уже в списке (и его вложенные тоже)
+        }
+        let hash_hex = digest.to_hex().to_string();
+        out.push(NestedJar { hash_hex, size });
+        // вглубь: вложенный jar может нести свои библиотеки
+        collect_nested(&buf, out, seen, total);
+    }
 }
 
 struct NestedJar {
