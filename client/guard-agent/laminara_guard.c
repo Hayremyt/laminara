@@ -253,36 +253,6 @@ static void guard_trusted_class_add(const char *prefix) {
 #endif
 }
 
-static int guard_trusted_contains(const char *path) {
-    int found = 0;
-#ifdef _WIN32
-    EnterCriticalSection(&TRUSTED_LOCK);
-#else
-    pthread_mutex_lock(&TRUSTED_LOCK);
-#endif
-    for (int i = 0; i < TRUSTED_COUNT && !found; i++) {
-        if (strcmp(TRUSTED_FILES[i], path) == 0) found = 1;
-    }
-#ifdef _WIN32
-    LeaveCriticalSection(&TRUSTED_LOCK);
-#else
-    pthread_mutex_unlock(&TRUSTED_LOCK);
-#endif
-    return found;
-}
-
-/* basename пути (после последнего '/'), строка возвращается внутри buf */
-static const char *base_name(const char *path, char *buf, size_t buf_size) {
-    const char *slash = strrchr(path, '/');
-    if (slash == NULL) slash = strrchr(path, '\\');
-    const char *name = slash != NULL ? slash + 1 : path;
-    size_t len = strlen(name);
-    if (len >= buf_size) len = buf_size - 1;
-    memcpy(buf, name, len);
-    buf[len] = '\0';
-    return buf;
-}
-
 /* blake3 файла + размер против ожидаемых. 0 — не совпало. */
 static int nested_verify_file(const char *path, const char *hash_hex, const char *size_str);
 
@@ -548,14 +518,26 @@ static int guard_location_trusted(const char *loc) {
     }
     /* Вложенный jar (jar-in-jar): часть платформ извлекает их во временную
      * папку с переименованием, и CodeSource не совпадает с F-списком по
-     * хвосту. Решает содержимое: blake3 против подписанных модов. Для fopen
-     * нужен абсолютный путь — norm после нормализации срезает ведущий слэш. */
+     * хвосту. Решает содержимое: blake3 против подписанных модов. fopen
+     * требует абсолютный путь в оригинальном регистре — берём decoded. */
     char abspath[4096];
-    if (norm[0] == '/') {
-        snprintf(abspath, sizeof(abspath), "%s", norm);
-    } else {
-        snprintf(abspath, sizeof(abspath), "/%s", norm);
+    size_t dl2 = strlen(decoded);
+    size_t w = 0;
+    const char *q = decoded;
+    if (dl2 > 0 && decoded[0] != '/') {
+        abspath[w++] = '/';
     }
+    for (; *q != '\0' && w + 1 < sizeof(abspath); q++) {
+        char c = *q;
+#ifdef _WIN32
+        if (w == 1 && abspath[0] == '/' && c == '/'
+            && q + 1 < decoded + dl2 && isalpha((unsigned char) q[1])) {
+            continue;
+        }
+#endif
+        abspath[w++] = c;
+    }
+    abspath[w] = '\0';
     if (nested_jar_known(abspath)) return 1;
     return 0;
 }
@@ -889,15 +871,30 @@ guard_class_hook(jvmtiEnv *jvmti, JNIEnv *jni, jclass class_being_redefined,
                  * во временный каталог с переименованием — путь не совпадёт
                  * с F-списком по хвосту. Доверие решает СОДЕРЖИМОЕ:
                  * blake3 файла против хешей вложенных jar подписанных
-                 * модов. Для fopen нужен АБСОЛЮТНЫЙ путь — norm после
-                 * нормализации срезает ведущий слэш, восстанавливаем. */
+                 * модов. Для fopen нужен АБСОЛЮТНЫЙ путь в ОРИГИНАЛЬНОМ
+                 * регистре (на регистрозависимых ФС lowered norm не
+                 * откроется): decoded до lowercase, слэши целы. Ведущий
+                 * слэш восстановим, Windows-drive "/c:/..." — в "C:/...". */
                 if (!ok) {
                     char abspath[4096];
-                    if (norm[0] == '/') {
-                        snprintf(abspath, sizeof(abspath), "%s", norm);
-                    } else {
-                        snprintf(abspath, sizeof(abspath), "/%s", norm);
+                    size_t dl2 = strlen(decoded);
+                    size_t w = 0;
+                    const char *q = decoded;
+                    if (dl2 > 0 && decoded[0] != '/') {
+                        abspath[w++] = '/';
                     }
+                    for (; *q != '\0' && w + 1 < sizeof(abspath); q++) {
+                        char c = *q;
+#ifdef _WIN32
+                        /* "/c:/..." из file:///C:/... — вернуть "C:/..." */
+                        if (w == 1 && abspath[0] == '/' && c == '/'
+                            && q + 1 < decoded + dl2 && isalpha((unsigned char) q[1])) {
+                            continue;
+                        }
+#endif
+                        abspath[w++] = c;
+                    }
+                    abspath[w] = '\0';
                     if (nested_jar_known(abspath)) ok = 1;
                 }
                 if (ok) {
