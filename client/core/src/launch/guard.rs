@@ -92,15 +92,14 @@ pub(crate) fn deploy(
     let port = listener.local_addr().ok()?.port();
 
     let files = classpath_files.to_vec();
-    // Имена jar, вложенных в манифестные jar (jar-in-jar: JarJar/UnionFS).
-    // NeoForge на части платформ распаковывает вложенные jar во временную
-    // папку, и CodeSource классов из них указывает на файл вне манифеста
-    // (например sqlite-jdbc изнутри voxy). Агент доверяет локацию, если её
-    // имя файла есть в этом списке — имена уникальны в пределах сборки,
-    // а класс всё равно должен прийти с файловым CodeSource: память/натива
-    // это не спасает.
+    // Вложенные jar (jar-in-jar: JarJar/UnionFS) с их СОДЕРЖИМЫМ. На части
+    // платформ загрузчик извлекает их во временную папку, переименовывая
+    // ("<мод>-<библиотека>-<случайное>.jar"), и CodeSource классов указывает
+    // на temp-файл вне манифеста. Имя подделать можно, хеш — нет: агент
+    // получает blake3 каждого вложенного jar (посчитан из подписанных
+    // модов) и при temp-CodeSource сверяет содержимое файла.
     let nested = manifest
-        .map(|manifest| nested_jar_names(manifest, profile_dir))
+        .map(|manifest| nested_jars(manifest, profile_dir))
         .unwrap_or_default();
     // Страховочный эшелон: префиксы имён классов из манифеста
     // (laminara.settings.json → guardTrustedClasses). Только для классов
@@ -115,38 +114,56 @@ pub(crate) fn deploy(
     Some(GuardAgent { path, port })
 }
 
-/// Имена файлов всех jar-in-jar внутри манифестных jar (один уровень
-/// вложенности — как их обрабатывают JarJar/UnionFS у NeoForge/Fabric).
-/// Читается только центральный каталог zip: дёшево даже на сотне модов.
-fn nested_jar_names(manifest: &Manifest, profile_dir: &Path) -> Vec<String> {
-    let mut names = Vec::new();
+/// Вложенные jar всех манифестных модов: blake3 + размер (имя не участвует).
+/// Читает только центральные каталоги zip; содержимое вложенных jar —
+/// гарантированно то же, что лежит в подписанном моде у игрока (файлы
+/// модов проверены синком и liveVerify). Дубликат содержимого — одна запись.
+fn nested_jars(manifest: &Manifest, profile_dir: &Path) -> Vec<NestedJar> {
+    let mut out: Vec<NestedJar> = Vec::new();
     for file in &manifest.files {
         let path = file.path.clone();
         if !path.ends_with(".jar") || !path.starts_with("mods/") {
             continue; // jar-in-jar живут в модах
         }
-        let full = profile_dir.join(&path);
-        let data = match std::fs::read(&full) {
-            Ok(data) => data,
-            Err(_) => continue,
+        let Ok(data) = std::fs::read(profile_dir.join(&path)) else {
+            continue;
         };
-        if let Ok(cursor) = zip::read::ZipArchive::new(std::io::Cursor::new(&data[..])) {
-            for name in cursor.file_names() {
-                let Some(base) = name.rsplit('/').next() else {
-                    continue;
-                };
-                if base.ends_with(".jar") {
-                    names.push(base.to_string());
-                }
+        let Ok(mut archive) = zip::read::ZipArchive::new(std::io::Cursor::new(&data[..])) else {
+            continue;
+        };
+        for index in 0..archive.len() {
+            let Ok(entry) = archive.by_index(index) else {
+                continue;
+            };
+            let Some(base) = entry.name().rsplit('/').next() else {
+                continue;
+            };
+            if !base.ends_with(".jar") {
+                continue;
             }
+            let mut buf = Vec::new();
+            if std::io::Read::read_to_end(&mut std::io::BufReader::new(entry), &mut buf).is_err() {
+                continue;
+            }
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(&buf);
+            let hash_hex = hasher.finalize().to_hex().to_string();
+            let size = buf.len() as u64;
+            if out.iter().any(|j| j.hash_hex == hash_hex) {
+                continue; // та же библиотека в другом моде — запись уже есть
+            }
+            out.push(NestedJar { hash_hex, size });
         }
     }
-    names.sort();
-    names.dedup();
-    names
+    out
 }
 
-fn serve(listener: TcpListener, files: Vec<String>, nested: Vec<String>, trusted_classes: Vec<String>) {
+struct NestedJar {
+    hash_hex: String,
+    size: u64,
+}
+
+fn serve(listener: TcpListener, files: Vec<String>, nested: Vec<NestedJar>, trusted_classes: Vec<String>) {
     // Агент ретраит подключение до 15 секунд: держим слушатель открытым.
     listener
         .set_nonblocking(true)
@@ -190,11 +207,13 @@ fn serve(listener: TcpListener, files: Vec<String>, nested: Vec<String>, trusted
     for file in &files {
         let _ = writeln!(writer, "F {file}");
     }
-    // J <имя jar>: jar-in-jar из манифестных модов. Класс с CodeSource на
-    // файл с таким именем доверяется, даже если файл лежит вне сборки
-    // (распакованные вложенные jar у NeoForge на части платформ).
-    for name in &nested {
-        let _ = writeln!(writer, "J {name}");
+    // J <blake3hex> <size>: вложенный jar из манифестного мода. Имя
+    // temp-копии не участвует (на macOS загрузчик переименовывает
+    // непредсказуемо) — агент при temp-CodeSource подбирает кандидатов
+    // по размеру и сверяет содержимое по blake3. Подделать содержимое
+    // подписанного мода нельзя, имя — можно, потому имя не проверяется.
+    for jar in &nested {
+        let _ = writeln!(writer, "J {} {}", jar.hash_hex, jar.size);
     }
     // C <префикс>: страховочные доверенные классы из манифеста
     // (guardTrustedClasses). Запасной вариант — см. docs/launcher/guard.mdx.

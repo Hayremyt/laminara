@@ -40,6 +40,8 @@
 #include <string.h>
 #include <time.h>
 
+#include "blake3.h"
+
 #ifdef _WIN32
 /* winsock2.h ДО windows.h: иначе mingw ругается на переопределения */
 #include <winsock2.h>
@@ -109,12 +111,22 @@ static void guard_unlock(void) { pthread_mutex_unlock(&GUARD_SEND_LOCK); }
 static char **TRUSTED_FILES = NULL;
 static int TRUSTED_COUNT = 0;
 static int TRUSTED_CAP = 0;
-/* --- имена jar-in-jar из манифестных модов: класс с CodeSource на файл
- * с таким именем доверяется, даже если файл распакован вне сборки
- * (NeoForge на части платформ извлекает вложенные jar во временную папку,
- * и локация не совпадает с F-списком по хвосту). Память/натива это не
- * спасает: локация обязана быть файловой. --- */
-static char **NESTED_JARS = NULL;
+/* --- вложенные jar (jar-in-jar): «blake3 содержимого → размер».
+ * Моды несут библиотеки внутри себя (JarJar); на macOS загрузчик
+ * ИЗВЛЕКАЕТ их во временный каталог с переименованием
+ * ("gadgetsngizmos-sqlite-jdbc-<случайное>.jar"), и CodeSource классов
+ * указывает на этот temp-файл — по имени он непринадлежащий манифесту.
+ * Доверие решает СОДЕРЖИМОЕ: агент знает blake3 каждого вложенного jar
+ * (посчитан лаунчером из подписанных модов), при классе с temp-CodeSource
+ * подбирает кандидатов по размеру, читает файл, хеширует и сверяет.
+ * Имя temp-файла в решении не участвует: подделать его можно, содержимое
+ * подписанного мода нельзя. Локация всё равно обязана быть файловой —
+ * память/натива это не спасает. --- */
+typedef struct {
+    char *hash_hex; /* blake3 содержимого вложенного jar, hex */
+    char *size_str; /* размер вложенного jar, байтов, строкой */
+} nested_entry;
+static nested_entry *NESTED_JARS = NULL;
 static int NESTED_COUNT = 0;
 static int NESTED_CAP = 0;
 /* --- страховочные доверенные классы из манифеста (guardTrustedClasses):
@@ -168,15 +180,20 @@ static void guard_trusted_add(const char *path) {
 #endif
 }
 
-/* Добавить имя jar-in-jar в список доверенных (команда "J <имя>"). */
-static void guard_nested_add(const char *name) {    size_t len = strlen(name);
-    char *copy = malloc(len + 1);
-    if (copy == NULL) return;
-    for (size_t i = 0; i < len; i++) {
-        char c = name[i];
-        copy[i] = (c == '/' || c == '\\') ? '/' : (char) tolower((unsigned char) c);
+/* Добавить вложенный jar (команда "J <blake3hex> <size>").
+ * Имя temp-копии в решении не участвует вовсе: подделать его можно,
+ * содержимое подписанного мода нельзя. Размер — дешёвая первичная
+ * отсечка кандидатов, blake3 — окончательное решение. */
+static void guard_nested_add(const char *hash_hex, const char *size_str) {
+    char *hash_copy = malloc(strlen(hash_hex) + 1);
+    char *size_copy = malloc(strlen(size_str) + 1);
+    nested_entry *grown = NULL;
+    if (hash_copy == NULL || size_copy == NULL) {
+        free(hash_copy); free(size_copy);
+        return;
     }
-    copy[len] = '\0';
+    strcpy(hash_copy, hash_hex);
+    strcpy(size_copy, size_str);
 #ifdef _WIN32
     EnterCriticalSection(&TRUSTED_LOCK);
 #else
@@ -184,14 +201,19 @@ static void guard_nested_add(const char *name) {    size_t len = strlen(name);
 #endif
     if (NESTED_COUNT == NESTED_CAP) {
         int cap = NESTED_CAP ? NESTED_CAP * 2 : 16;
-        char **grown = realloc(NESTED_JARS, (size_t) cap * sizeof(char *));
+        grown = realloc(NESTED_JARS, (size_t) cap * sizeof(nested_entry));
         if (grown != NULL) {
             NESTED_JARS = grown;
             NESTED_CAP = cap;
         }
     }
-    if (NESTED_COUNT < NESTED_CAP) NESTED_JARS[NESTED_COUNT++] = copy;
-    else free(copy);
+    if (NESTED_COUNT < NESTED_CAP) {
+        NESTED_JARS[NESTED_COUNT].hash_hex = hash_copy;
+        NESTED_JARS[NESTED_COUNT].size_str = size_copy;
+        NESTED_COUNT++;
+    } else {
+        free(hash_copy); free(size_copy);
+    }
 #ifdef _WIN32
     LeaveCriticalSection(&TRUSTED_LOCK);
 #else
@@ -261,30 +283,102 @@ static const char *base_name(const char *path, char *buf, size_t buf_size) {
     return buf;
 }
 
+/* blake3 файла + размер против ожидаемых. 0 — не совпало. */
+static int nested_verify_file(const char *path, const char *hash_hex, const char *size_str);
+
+/* Файл — легитимный извлечённый jar-in-jar? Решает СОДЕРЖИМОЕ, имя не
+ * участвует вовсе: temp-копии переименовываются непредсказуемо
+ * ("gadgetsngizmos-sqlite-jdbc-<случайное>.jar"), а подделать имя —
+ * тривиально. Кандидаты отбираются по размеру файла (дешёвая отсечка),
+ * затем файл целиком хешируется: blake3 совпал хотя бы с одним вложенным
+ * jar из подписанных модов — доверие (загрузчик тегируется), иначе
+ * инцидент. Путь НЕ проверяется: доверие даёт только содержимое. Файл
+ * из F-списка и так доверен раньше; любой ДРУГОЙ путь (temp, память
+ * пользователя, куда угодно) проходит одну и ту же хеш-сверку —
+ * подделать содержимое подписанного мода нельзя в любом каталоге. */
 static int nested_jar_known(const char *path) {
-    char name[256];
-    base_name(path, name, sizeof(name));
-    int found = 0;
+    long file_size = 0;
+    {
+        FILE *f = fopen(path, "rb");
+        if (f == NULL) return 0;
+        if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return 0; }
+        file_size = ftell(f);
+        fclose(f);
+        if (file_size <= 0) return 0;
+    }
+    char hash_hex[128];
+    char size_str[32];
 #ifdef _WIN32
     EnterCriticalSection(&TRUSTED_LOCK);
 #else
     pthread_mutex_lock(&TRUSTED_LOCK);
 #endif
-    for (int i = 0; i < NESTED_COUNT && !found; i++) {
-        if (strcmp(NESTED_JARS[i], name) == 0) found = 1;
+    /* кандидаты по размеру */
+    int candidates[64];
+    int cand_count = 0;
+    for (int i = 0; i < NESTED_COUNT && cand_count < 64; i++) {
+        if (strtoul(NESTED_JARS[i].size_str, NULL, 10) == (unsigned long) file_size) {
+            candidates[cand_count++] = i;
+        }
     }
 #ifdef _WIN32
     LeaveCriticalSection(&TRUSTED_LOCK);
 #else
     pthread_mutex_unlock(&TRUSTED_LOCK);
 #endif
-    return found;
+    if (cand_count == 0) return 0;
+    for (int c = 0; c < cand_count; c++) {
+        snprintf(hash_hex, sizeof(hash_hex), "%s", NESTED_JARS[candidates[c]].hash_hex);
+        snprintf(size_str, sizeof(size_str), "%s", NESTED_JARS[candidates[c]].size_str);
+        if (nested_verify_file(path, hash_hex, size_str)) return 1;
+    }
+    return 0;
+}
+
+/* blake3 файла + размер против ожидаемых. 0 — не совпало. */
+static int nested_verify_file(const char *path, const char *hash_hex, const char *size_str) {
+    FILE *f = fopen(path, "rb");
+    if (f == NULL) return 0;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return 0; }
+    long file_size = ftell(f);
+    if (file_size <= 0 || strtoul(size_str, NULL, 10) != (unsigned long) file_size) {
+        fclose(f);
+        return 0;
+    }
+    rewind(f);
+    blake3_hasher hasher;
+    blake3_hasher_init(&hasher);
+    unsigned char chunk[65536];
+    size_t read;
+    while ((read = fread(chunk, 1, sizeof(chunk), f)) > 0) {
+        blake3_hasher_update(&hasher, chunk, read);
+    }
+    fclose(f);
+    uint8_t digest[BLAKE3_OUT_LEN];
+    blake3_hasher_finalize(&hasher, digest, BLAKE3_OUT_LEN);
+    char actual[BLAKE3_OUT_LEN * 2 + 1];
+    static const char hex_digits[] = "0123456789abcdef";
+    for (int i = 0; i < BLAKE3_OUT_LEN; i++) {
+        actual[i * 2] = hex_digits[digest[i] >> 4];
+        actual[i * 2 + 1] = hex_digits[digest[i] & 0xF];
+    }
+    actual[BLAKE3_OUT_LEN * 2] = '\0';
+    return strcmp(actual, hash_hex) == 0;
 }
 
 /* Имя класса под страховочным префиксом? (префикс "org.sqlite." совпадает
- * с "org.sqlite.JDBC" и "org.sqlite.jdbc3.J"; точное совпадение тоже). */
+ * с "org.sqlite.JDBC" и "org.sqlite.jdbc3.J"; точное совпадение тоже).
+ * Имя класса из ClassFileLoadHook приходит в VM-формате СО СЛЭШАМИ
+ * ("org/sqlite/JDBC"), префикс из манифеста — с точками: перед сравнением
+ * копируем имя, заменяя '/' на '.', иначе сверка всегда ложна. */
 static int class_prefix_known(const char *name) {
     if (name == NULL) return 0;
+    char dotted[1024];
+    size_t len = strlen(name);
+    if (len >= sizeof(dotted)) return 0;
+    for (size_t i = 0; i <= len; i++) {
+        dotted[i] = name[i] == '/' ? '.' : name[i];
+    }
     int found = 0;
 #ifdef _WIN32
     EnterCriticalSection(&TRUSTED_LOCK);
@@ -294,8 +388,8 @@ static int class_prefix_known(const char *name) {
     for (int i = 0; i < TRUSTED_CLASSES_COUNT && !found; i++) {
         const char *prefix = TRUSTED_CLASSES[i];
         size_t plen = strlen(prefix);
-        if (strncmp(name, prefix, plen) == 0
-            && (name[plen] == '\0' || name[plen] == '.')) {
+        if (strncmp(dotted, prefix, plen) == 0
+            && (dotted[plen] == '\0' || dotted[plen] == '.')) {
             found = 1;
         }
     }
@@ -497,7 +591,11 @@ static void guard_reader(void) {
                 if (strncmp(buf, "F ", 2) == 0) {
                     guard_trusted_add(buf + 2);
                 } else if (strncmp(buf, "J ", 2) == 0) {
-                    guard_nested_add(buf + 2);
+                    /* "J <blake3hex> <size>" — содержимое решает, имя нет */
+                    char hash[128], size[32];
+                    if (sscanf(buf + 2, "%127s %31s", hash, size) == 2) {
+                        guard_nested_add(hash, size);
+                    }
                 } else if (strncmp(buf, "C ", 2) == 0) {
                     guard_trusted_class_add(buf + 2);
                 } else if (strncmp(buf, "GO", 2) == 0) {

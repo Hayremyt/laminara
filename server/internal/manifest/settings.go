@@ -33,29 +33,29 @@ var DefaultUserWritable = []string{
 }
 
 type Settings struct {
-	UserWritable    []string `json:"userWritable"`
-	Enforced        []string `json:"enforced"`
-	VerifyExclusion []string `json:"verifyExclusion"`
-	LiveVerify      []string `json:"liveVerify"`
+	UserWritable     []string     `json:"userWritable"`
+	Enforced         []string     `json:"enforced"`
+	VerifyExclusion  []string     `json:"verifyExclusion"`
+	LiveVerify       []string     `json:"liveVerify"`
 	// GuardTrustedClasses — страховочные префиксы имён классов для сторожа
-	// (см. settings_validate.go и docs/launcher/guard.mdx). Запасной
+	// (см. settings_validate.go и docs/builds/settings.mdx). Запасной
 	// вариант: платформенные кейсы чинятся кодом агента.
-	GuardTrustedClasses []string     `json:"guardTrustedClasses,omitempty"`
-	ServerAddress       string       `json:"serverAddress"`
-	Tagline             string       `json:"tagline,omitempty"`
-	Description         string       `json:"description,omitempty"`
-	Banner              string       `json:"banner,omitempty"`
-	Cover               string       `json:"cover,omitempty"`
-	Loader              string       `json:"loader"`
-	Install             string       `json:"install,omitempty"`
-	Compat              string       `json:"compat,omitempty"`
-	CompatFiles         []string     `json:"compatFiles,omitempty"`
-	JvmArgs             []string     `json:"jvmArgs,omitempty"`
-	GameArgs            []string     `json:"gameArgs,omitempty"`
-	Classpath           []string     `json:"classpath,omitempty"`
-	ClasspathExclude    []string     `json:"classpathExclude,omitempty"`
-	MainClass           string       `json:"mainClass,omitempty"`
-	Features            *FeatureSpec `json:"features,omitempty"`
+	GuardTrustedClasses []string `json:"guardTrustedClasses,omitempty"`
+	ServerAddress    string       `json:"serverAddress"`
+	Tagline          string       `json:"tagline,omitempty"`
+	Description      string       `json:"description,omitempty"`
+	Banner           string       `json:"banner,omitempty"`
+	Cover            string       `json:"cover,omitempty"`
+	Loader           string       `json:"loader"`
+	Install          string       `json:"install,omitempty"`
+	Compat           string       `json:"compat,omitempty"`
+	CompatFiles      []string     `json:"compatFiles,omitempty"`
+	JvmArgs          []string     `json:"jvmArgs,omitempty"`
+	GameArgs         []string     `json:"gameArgs,omitempty"`
+	Classpath        []string     `json:"classpath,omitempty"`
+	ClasspathExclude []string     `json:"classpathExclude,omitempty"`
+	MainClass        string       `json:"mainClass,omitempty"`
+	Features         *FeatureSpec `json:"features,omitempty"`
 }
 
 type FeatureSpec struct {

@@ -78,9 +78,22 @@ fn deploy_guard() {
         .join("../guard-agent");
 
     let mut build = cc::Build::new();
+    // blake3 portable-режим: SIMD-реализации (sse2/sse41/avx/avx512 + их asm,
+    // на arm64 — neon) не собираются через cc кросс-тулчейнами, а скорость
+    // сторожу не нужна — файлы маленькие, проверки редкие. Флаги отключают
+    // SIMD-пути dispatch'а: *_NO_* для x86, BLAKE3_USE_NEON=0 для arm64.
     build
         .file(src_dir.join("laminara_guard.c"))
+        .file(src_dir.join("blake3-c/blake3.c"))
+        .file(src_dir.join("blake3-c/blake3_dispatch.c"))
+        .file(src_dir.join("blake3-c/blake3_portable.c"))
         .include(src_dir.join("include"))
+        .include(src_dir.join("blake3-c"))
+        .define("BLAKE3_NO_SSE2", None)
+        .define("BLAKE3_NO_SSE41", None)
+        .define("BLAKE3_NO_AVX2", None)
+        .define("BLAKE3_NO_AVX512", None)
+        .define("BLAKE3_USE_NEON", "0")
         .warnings(false)
         .opt_level(2);
     build.compile("laminara_guard");
@@ -132,6 +145,35 @@ pub extern "system" fn Agent_OnUnload(vm: *mut c_void) {
         "-o".into(),
         dll.display().to_string(),
     ];
+    // Кросс-сборка (osxcross/cargo-xwin): rustc без --target соберёт cdylib
+    // под ХОСТ и с хостовым линковщиком — таргет и его линкер передаём явно.
+    let target = std::env::var("TARGET").unwrap_or_default();
+    if !target.is_empty() {
+        rustc_args.push(format!("--target={target}"));
+        // cc-крейт уже выставил CC_<target>/AR_<target> (osxcross, cargo-xwin) —
+        // rustc для линковки cdylib берёт линкер из тех же переменных.
+        if target_os == "windows" && target_env == "msvc" {
+            // cargo-xwin ставит CC=clang-cl, но rustc вызывает линкер в
+            // POSIX-режиме, и MSVC-флаги (/NOLOGO, /NXCOMPAT) не разбираются.
+            // Нативный MSVC-линкер из xwin — lld-link: флаги принимает сам.
+            rustc_args.push("-Clinker=lld-link".into());
+        } else {
+            if let Ok(cc) = std::env::var(format!("CC_{}", target.replace('-', "_"))) {
+                if !cc.is_empty() {
+                    rustc_args.push(format!("-Clinker={cc}"));
+                }
+            }
+            if let Ok(cc) = std::env::var(format!("CC_{}", target.replace('_', "-"))) {
+                if !cc.is_empty() {
+                    rustc_args.push(format!("-Clinker={cc}"));
+                }
+            }
+            // при явном --target rustc не тащит системные библиотеки хоста —
+            // они перечислены ниже через -Clink-arg; GNU-линкеру нужен
+            // -nodefaultlibs, иначе он тянет host-default libc.
+            rustc_args.push("-Clink-arg=-nodefaultlibs".into());
+        }
+    }
     // Наши аргументы линковщик ставит в самый конец команды (после
     // -nodefaultlibs), когда CRT уже прошёл. GNU ld резолвит за один проход
     // слева направо, поэтому libc-символы C-архива не находятся: повторяем
