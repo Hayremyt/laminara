@@ -184,7 +184,7 @@ pub extern "system" fn Agent_OnUnload(vm: *mut c_void) {
             rustc_args.push("-Clink-arg=ws2_32.lib".into());
         }
         "windows" => {
-            for lib in ["-lws2_32", "-lkernel32", "-lmsvcrt", "-lmingwex"] {
+            for lib in ["-lws2_32", "-lkernel32", "-lmsvcrt", "-lmingwex", "-lgcc"] {
                 rustc_args.push(format!("-Clink-arg={lib}"));
             }
         }

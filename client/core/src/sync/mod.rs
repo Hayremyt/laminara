@@ -21,6 +21,7 @@ use checking::{disk_work, CheckProgress};
 use crate::backoff;
 use crate::error::{describe, CoreError};
 use crate::features::{self, FeatureSelection};
+use crate::launch::LAUNCH_PROFILE_NAME as LaunchProfileName;
 use crate::manifest::{object_key, validate_manifest_path};
 use crate::proto::core::v1::{FilePolicy, Hash, HashAlgo, Manifest, ManifestFile};
 use crate::transport::Transport;
@@ -1283,9 +1284,17 @@ fn verify(profile_dir: &Path, state_dir: &Path, hash_contents: bool) -> Vec<Stri
     broken
 }
 
+/// Файлы, чьё содержимое быстрая проверка перед запуском обязана сверять
+/// по хешу, а не только по размеру: всё, что исполняется или управляет
+/// запуском JVM. Подмена такого файла с сохранением размера должна ловиться.
 fn carries_code(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
-    lower.ends_with(".jar")
+    // Профиль запуска: mainClass, classpath, jvmArgs, gameArgs.
+    lower == LaunchProfileName
+        // Рантайм: javaw.exe/java без расширения — нативный код до JVM.
+        || lower.starts_with("runtime/")
+        || lower.ends_with(".jar")
+        || lower.ends_with(".exe")
         || lower.ends_with(".dll")
         || lower.ends_with(".so")
         || lower.ends_with(".dylib")
@@ -2655,6 +2664,85 @@ mod tests {
         assert_eq!(
             broken,
             vec!["mods/gone.jar".to_string(), "mods/tampered.jar".to_string()]
+        );
+    }
+
+    #[test]
+    fn verify_installed_catches_same_size_tampering_of_launch_files() {
+        // Подмена с сохранением размера: размер совпадает, но содержимое чужое.
+        // Профиль запуска, exe рантайма и java без расширения обязаны ловиться
+        // по хешу, а не только по размеру.
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = tmp.path().join("profile");
+        let state = profile.join(".laminara");
+        std::fs::create_dir_all(&state).unwrap();
+
+        let mut of_x = Hasher::for_algo(HashAlgo::Blake3 as i32).unwrap();
+        of_x.update(b"x");
+        let hash_of_x = of_x.finalize_hex();
+
+        // На диске "y" (тот же размер, другое содержимое), в ledger — хеш "x".
+        let cases = [
+            "laminara.profile.json",
+            "runtime/windows-x64/bin/javaw.exe",
+            "runtime/linux/bin/java",
+        ];
+        for path in cases {
+            let target = profile.join(path);
+            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+            std::fs::write(&target, b"y").unwrap();
+            set_mode(&target, 0o444);
+
+            let mut ledger: Ledger = BTreeMap::new();
+            ledger.insert(
+                path.to_string(),
+                OwnedEntry {
+                    object_hash: hash_of_x.clone(),
+                    class: FilePolicy::Unspecified as i32,
+                    placement: Placement::Hardlink,
+                    released: false,
+                    size: 1,
+                    algo: HashAlgo::Blake3 as i32,
+                },
+            );
+            save_ledger(&state.join(LEDGER_FILE), &ledger).unwrap();
+
+            let broken = verify_installed(&profile, &state);
+            assert_eq!(broken, vec![path.to_string()], "{path} должен ловиться");
+        }
+    }
+
+    #[test]
+    fn verify_installed_hashes_asset_index_by_size_only() {
+        // Контрольная пара: не-код (asset index) того же размера содержимое
+        // может менять — быстрая проверка его содержимое не хеширует.
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = tmp.path().join("profile");
+        let state = profile.join(".laminara");
+        std::fs::create_dir_all(&state).unwrap();
+
+        let target = profile.join("assets/indexes/17.json");
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, b"x").unwrap();
+        set_mode(&target, 0o444);
+
+        let mut ledger: Ledger = BTreeMap::new();
+        ledger.insert(
+            "assets/indexes/17.json".to_string(),
+            OwnedEntry {
+                object_hash: "obsolete".into(),
+                class: FilePolicy::Unspecified as i32,
+                placement: Placement::Hardlink,
+                released: false,
+                size: 1,
+                algo: HashAlgo::Blake3 as i32,
+            },
+        );
+        save_ledger(&state.join(LEDGER_FILE), &ledger).unwrap();
+
+        assert!(
+            verify_installed(&profile, &state).is_empty(),
+            "не-код сверяется только по размеру"
         );
     }
 
