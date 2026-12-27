@@ -14,6 +14,11 @@ fn read_for(exe: &Path) -> Option<String> {
     read_from(exe).or_else(|| read_beside(exe))
 }
 
+/// Конфиг рядом с бинарем — устройство macOS-бандла: ключ и брендинг лежат
+/// в Contents/Resources, чтобы не перепечатывать подписанный mach-o.
+/// На остальных платформах бинарь один и рядом с ним никто не должен
+/// подсовывать свой якорь доверия — там читается только trailer.
+#[cfg(target_os = "macos")]
 fn read_beside(exe: &Path) -> Option<String> {
     let resources = exe
         .parent()?
@@ -25,6 +30,11 @@ fn read_beside(exe: &Path) -> Option<String> {
         return None;
     }
     Some(payload)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn read_beside(_exe: &Path) -> Option<String> {
+    None
 }
 
 fn read_from(path: &Path) -> Option<String> {
@@ -92,6 +102,7 @@ mod tests {
         assert_eq!(read_from(&path), None);
     }
 
+    #[cfg(target_os = "macos")]
     fn bundle(name: &str, executable: &[u8], config: Option<&str>) -> std::path::PathBuf {
         let root = std::env::temp_dir().join(name).join("Laminara.app");
         let _ = std::fs::remove_dir_all(&root);
@@ -105,6 +116,7 @@ mod tests {
         exe
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn reads_the_config_that_lies_next_to_the_app_bundle() {
         let config = r#"{"endpoints":[{"id":"main","baseUrl":"https://bundle.example"}]}"#;
@@ -113,6 +125,7 @@ mod tests {
         assert_eq!(read_for(&exe).as_deref(), Some(config));
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_bundle_without_the_file_stays_unconfigured() {
         let exe = bundle("laminara-bundle-empty", b"signed mach-o", None);
@@ -120,6 +133,7 @@ mod tests {
         assert_eq!(read_for(&exe), None);
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn the_trailer_wins_over_the_file_in_the_bundle() {
         let config = r#"{"endpoints":[{"id":"main","baseUrl":"https://trailer.example"}]}"#;
@@ -142,5 +156,19 @@ mod tests {
         let path = write_candidate(&dir, "broken", &body);
 
         assert_eq!(read_from(&path), None);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_config_beside_the_binary_is_not_trusted_outside_macos() {
+        // Вне macOS-бандла файл рядом с exe не читается: подложить свой
+        // laminara.client.json = подменить якорь доверия.
+        let dir = std::env::temp_dir().join("laminara-baked-beside");
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = r#"{"endpoints":[{"id":"main","baseUrl":"https://evil.example"}]}"#;
+        let exe = write_candidate(&dir, "laminara.exe", b"launcher binary");
+        std::fs::write(dir.join("Resources").join(BUNDLE_CONFIG), config).ok();
+
+        assert_eq!(read_for(&exe), None, "соседний конфиг вне macOS не доверенный");
     }
 }
