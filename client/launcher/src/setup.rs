@@ -160,20 +160,30 @@ fn load_or_bootstrap(paths: &LaminaraPaths, data_dir: &Path) -> Result<ClientCon
     let file = paths.config_file();
     let embedded = client_config()?;
 
-    let mut endpoints = embedded.endpoints.clone();
-    if let Ok(base) = std::env::var("LAMINARA_BASE") {
-        endpoints = vec![EndpointConfig {
-            id: "local".into(),
-            base_url: base,
-        }];
-    }
+    // env-переопределения — только для dev-сборок: в релизе они дают
+    // подмену якоря доверия (свой сервер + свой ключ в обход вшитого).
+    #[cfg(debug_assertions)]
+    let (endpoints, server_public_key_hex): (Vec<EndpointConfig>, String) = {
+        let mut endpoints = embedded.endpoints.clone();
+        if let Ok(base) = std::env::var("LAMINARA_BASE") {
+            endpoints = vec![EndpointConfig {
+                id: "local".into(),
+                base_url: base,
+            }];
+        }
+        let key = std::env::var("LAMINARA_SERVER_PUBKEY_HEX")
+            .ok()
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| embedded.server_public_key_hex.clone());
+        (endpoints, key)
+    };
+    #[cfg(not(debug_assertions))]
+    let (endpoints, server_public_key_hex): (Vec<EndpointConfig>, String) =
+        (embedded.endpoints.clone(), embedded.server_public_key_hex.clone());
+
     if endpoints.is_empty() {
         return Err("embedded client config has no endpoints".into());
     }
-    let server_public_key_hex = std::env::var("LAMINARA_SERVER_PUBKEY_HEX")
-        .ok()
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| embedded.server_public_key_hex.clone());
 
     if file.exists() {
         let mut config = ClientConfig::load(&file).map_err(|e| e.to_string())?;
