@@ -1241,43 +1241,226 @@ pub async fn sync(
 }
 
 pub fn verify_installed(profile_dir: &Path, state_dir: &Path) -> Vec<String> {
-    verify(profile_dir, state_dir, false)
+    verify(profile_dir, state_dir, false, None)
 }
 
 pub fn verify_contents(profile_dir: &Path, state_dir: &Path) -> Vec<String> {
-    verify(profile_dir, state_dir, true)
+    verify(profile_dir, state_dir, true, None)
 }
 
-fn verify(profile_dir: &Path, state_dir: &Path, hash_contents: bool) -> Vec<String> {
+/// Вариант с опциональным эталоном: `Some` — ledger сверяется с манифестом.
+pub fn verify_installed_with_option(
+    profile_dir: &Path,
+    state_dir: &Path,
+    expected: Option<&LedgerReference>,
+) -> Vec<String> {
+    verify(profile_dir, state_dir, false, expected)
+}
+
+pub fn verify_contents_with_option(
+    profile_dir: &Path,
+    state_dir: &Path,
+    expected: Option<&LedgerReference>,
+) -> Vec<String> {
+    verify(profile_dir, state_dir, true, expected)
+}
+
+/// Эталон для сверки ledger: подписанный манифест (owned — уходит в
+/// блокирующую задачу) плюс локальный выбор опционалов. Файлы вшитого
+/// сторожа передаются отдельно — их в манифесте нет, но в ledger они есть.
+#[derive(Clone)]
+pub struct LedgerReference {
+    pub manifest: Manifest,
+    pub selection: FeatureSelection,
+    pub extra_files: Vec<ManifestFile>,
+}
+
+/// Совпадает ли ledger с эталоном. Сверяются только общие поля — путь,
+/// хеш объекта, размер, класс; локальные факты (placement/released) не
+/// трогаем, их подделка на исход проверки содержимого не влияет.
+/// Сверка в обе стороны: подменённая запись ловится прямым сравнением,
+/// выкинутая — подсчётом обязательных путей из манифеста.
+fn ledger_matches_manifest(ledger: &Ledger, expected: &LedgerReference) -> bool {
+    let optional = features::optional_paths(&expected.manifest.features);
+    let (_, active_files) =
+        features::resolve_active(&expected.manifest.features, &expected.selection);
+
+    // Ожидаемые записи: все включённые файлы манифеста + extra (сторож).
+    let mut expected_entries: HashMap<&str, (String, u64, i32)> = HashMap::new();
+    for file in expected.manifest.files.iter().chain(&expected.extra_files) {
+        if optional.contains(&file.path)
+            && !active_files.contains(&file.path)
+            && !expected_entries.contains_key(file.path.as_str())
+        {
+            continue;
+        }
+        let Some(object) = file.object.as_ref() else {
+            return false;
+        };
+        let Some(hash) = object.hash.as_ref() else {
+            return false;
+        };
+        expected_entries.insert(
+            file.path.as_str(),
+            (hex::encode(&hash.value), object.size, file.policy),
+        );
+    }
+
+    // ① Каждая запись ledger должна совпадать с эталоном.
+    for (path, entry) in ledger {
+        match expected_entries.get(path.as_str()) {
+            None => return false,
+            Some((hex, size, policy)) => {
+                if entry.object_hash != *hex
+                    || entry.size != *size
+                    || entry.class != *policy
+                {
+                    return false;
+                }
+            }
+        }
+    }
+
+    // ② Каждая обязательная запись эталона должна быть в ledger:
+    // выкинутая строка лишает файл защиты — это тоже подделка.
+    if ledger.len() != expected_entries.len() {
+        return false;
+    }
+    true
+}
+
+/// Запись для проверки, построенная из подписанного манифеста.
+struct ExpectedEntry {
+    hash: String,
+    algo: i32,
+    size: u64,
+    class: i32,
+}
+
+fn verify(
+    profile_dir: &Path,
+    state_dir: &Path,
+    hash_contents: bool,
+    expected: Option<&LedgerReference>,
+) -> Vec<String> {
     let ledger = match read_ledger(&state_dir.join(LEDGER_FILE)) {
         Ok(ledger) => ledger,
         Err(_) => return vec![format!(".laminara/{LEDGER_FILE}")],
     };
+    let Some(expected) = expected else {
+        return verify_by_ledger(profile_dir, &ledger, hash_contents);
+    };
+    if ledger_matches_manifest(&ledger, expected) {
+        // Ledger совпал с подписанным манифестом — обычный быстрый путь.
+        return verify_by_ledger(profile_dir, &ledger, hash_contents);
+    }
+    // Ledger расходится с манифестом: подделан или устарел. Содержимое
+    // сверяем с записями манифеста, а не с ledger — подделка самосогласована,
+    // сверка с ней бессмысленна. Битое докачается из CAS, ledger
+    // пересоберётся при синхронизации. Лишние строки ledger (их нет в
+    // манифесте) объявляем сломанными — discard уберёт их с диска.
     let mut broken = Vec::new();
-    for (path, entry) in &ledger {
+    let reference_entries = manifest_entries(expected);
+    for (path, entry) in &reference_entries {
+        if is_broken_against(profile_dir, path, entry, true) {
+            broken.push(path.clone());
+        }
+    }
+    for path in ledger.keys() {
+        if !reference_entries.contains_key(path) && validate_manifest_path(path).is_ok() {
+            broken.push(path.clone());
+        }
+    }
+    broken
+}
+
+/// Ожидаемые записи эталона: включённые файлы манифеста + extra (сторож),
+/// кроме UserWritable — их содержимое игроку можно менять.
+fn manifest_entries(expected: &LedgerReference) -> HashMap<String, ExpectedEntry> {
+    let optional = features::optional_paths(&expected.manifest.features);
+    let (_, active_files) =
+        features::resolve_active(&expected.manifest.features, &expected.selection);
+    let mut entries = HashMap::new();
+    for file in expected.manifest.files.iter().chain(&expected.extra_files) {
+        if optional.contains(&file.path)
+            && !active_files.contains(&file.path)
+            && !entries.contains_key(&file.path)
+        {
+            continue;
+        }
+        let (Some(object), Some(hash)) = (
+            file.object.as_ref(),
+            file.object.as_ref().and_then(|o| o.hash.as_ref()),
+        ) else {
+            continue;
+        };
+        if file.policy == FilePolicy::UserWritable as i32 {
+            continue;
+        }
+        entries.insert(
+            file.path.clone(),
+            ExpectedEntry {
+                hash: hex::encode(&hash.value),
+                algo: hash.algo,
+                size: object.size,
+                class: file.policy,
+            },
+        );
+    }
+    entries
+}
+
+/// Общий контроль одного файла: обычный ли он, read-only, размер, хеш.
+fn is_broken_against(
+    profile_dir: &Path,
+    path: &str,
+    entry: &ExpectedEntry,
+    hash_contents: bool,
+) -> bool {
+    let target = profile_dir.join(path);
+    if validate_manifest_path(path).is_err()
+        || safety::check_parents(profile_dir, &target, false).is_err()
+    {
+        return true;
+    }
+    let ledger_entry = OwnedEntry {
+        object_hash: entry.hash.clone(),
+        class: entry.class,
+        placement: Placement::Hardlink,
+        released: false,
+        size: entry.size,
+        algo: entry.algo,
+    };
+    match std::fs::symlink_metadata(&target) {
+        Ok(meta) if meta.file_type().is_symlink() => true,
+        Ok(meta) if !meta.is_file() => true,
+        Ok(meta) => {
+            !(meta.is_file()
+                && !safety::is_link(&meta)
+                && is_read_only(&meta)
+                && (entry.size == 0 || meta.len() == entry.size)
+                && (!(hash_contents || carries_code(path))
+                    || content_matches(&target, &ledger_entry)))
+        }
+        Err(_) => true,
+    }
+}
+
+/// Быстрый путь: сверяем диск с ledger (который уже проверен на совпадение
+/// с подписанным манифестом, либо эталона просто не было — прежнее поведение).
+fn verify_by_ledger(profile_dir: &Path, ledger: &Ledger, hash_contents: bool) -> Vec<String> {
+    let mut broken = Vec::new();
+    for (path, entry) in ledger {
         if entry.class == FilePolicy::UserWritable as i32 || entry.released {
             continue;
         }
-        let target = profile_dir.join(path);
-        if validate_manifest_path(path).is_err()
-            || safety::check_parents(profile_dir, &target, false).is_err()
-        {
-            broken.push(path.clone());
-            continue;
-        }
-        let intact = match std::fs::symlink_metadata(&target) {
-            Ok(meta) if meta.file_type().is_symlink() => false,
-            Ok(meta) if !meta.is_file() => false,
-            Ok(meta) => {
-                meta.is_file()
-                    && !safety::is_link(&meta)
-                    && is_read_only(&meta)
-                    && (entry.size == 0 || meta.len() == entry.size)
-                    && (!(hash_contents || carries_code(path)) || content_matches(&target, entry))
-            }
-            Err(_) => false,
+        let expected = ExpectedEntry {
+            hash: entry.object_hash.clone(),
+            algo: entry.algo,
+            size: entry.size,
+            class: entry.class,
         };
-        if !intact {
+        if is_broken_against(profile_dir, path, &expected, hash_contents) {
             broken.push(path.clone());
         }
     }
@@ -1880,6 +2063,9 @@ fn materialize_directory_hints(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proto::core::v1::{
+        FeatureGroup, FeatureModel, FeatureOption, ObjectRef, SelectionType,
+    };
     use std::sync::Arc;
 
     #[test]
@@ -2743,6 +2929,276 @@ mod tests {
         assert!(
             verify_installed(&profile, &state).is_empty(),
             "не-код сверяется только по размеру"
+        );
+    }
+
+    /// Манифест-эталон с одним файлом mods/ok.jar (содержимое "x").
+    fn reference_of_x() -> LedgerReference {
+        let mut of_x = Hasher::for_algo(HashAlgo::Blake3 as i32).unwrap();
+        of_x.update(b"x");
+        let hash_of_x = of_x.finalize_hex();
+        LedgerReference {
+            manifest: Manifest {
+                files: vec![ManifestFile {
+                    path: "mods/ok.jar".into(),
+                    object: Some(ObjectRef {
+                        hash: Some(Hash {
+                            algo: HashAlgo::Blake3 as i32,
+                            value: hex::decode(&hash_of_x).unwrap(),
+                        }),
+                        size: 1,
+                    }),
+                    policy: FilePolicy::Unspecified as i32,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            selection: FeatureSelection::default(),
+            extra_files: Vec::new(),
+        }
+    }
+
+    fn ledger_entry_of(hash: &str, class: i32, size: u64) -> OwnedEntry {
+        OwnedEntry {
+            object_hash: hash.to_string(),
+            class,
+            placement: Placement::Hardlink,
+            released: false,
+            size,
+            algo: HashAlgo::Blake3 as i32,
+        }
+    }
+
+    fn write_file_x(profile: &Path, path: &str, contents: &[u8]) {
+        let target = profile.join(path);
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, contents).unwrap();
+        set_mode(&target, 0o444);
+    }
+
+    #[test]
+    fn tampered_ledger_record_forces_full_check_and_finds_substituted_file() {
+        // Атака «подменить файл и вписать его хеш в ledger»: без эталона
+        // быстрая проверка молчит (хеши совпали), с эталоном ledger расходится
+        // с манифестом — содержимое проверяется по манифесту, подмена найдена.
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = tmp.path().join("profile");
+        let state = profile.join(".laminara");
+        std::fs::create_dir_all(&state).unwrap();
+
+        let mut of_x = Hasher::for_algo(HashAlgo::Blake3 as i32).unwrap();
+        of_x.update(b"x");
+        let hash_of_x = of_x.finalize_hex();
+        let mut of_evil = Hasher::for_algo(HashAlgo::Blake3 as i32).unwrap();
+        of_evil.update(b"evil");
+        let hash_of_evil = of_evil.finalize_hex();
+
+        write_file_x(&profile, "mods/ok.jar", b"evil");
+        let mut ledger: Ledger = BTreeMap::new();
+        ledger.insert(
+            "mods/ok.jar".into(),
+            ledger_entry_of(&hash_of_evil, FilePolicy::Unspecified as i32, 4),
+        );
+        save_ledger(&state.join(LEDGER_FILE), &ledger).unwrap();
+
+        assert!(
+            verify_installed(&profile, &state).is_empty(),
+            "без эталона согласованная подделка ledger молчит — сам вектор"
+        );
+
+        let reference = reference_of_x();
+        let broken = verify_installed_with_option(&profile, &state, Some(&reference));
+        assert_eq!(
+            broken,
+            vec!["mods/ok.jar".to_string()],
+            "с эталоном подмена найдена: содержимое не совпало с манифестом"
+        );
+    }
+
+    #[test]
+    fn demoted_class_in_ledger_forces_full_check() {
+        // immutable превратили в UserWritable — файл выпал бы из проверки.
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = tmp.path().join("profile");
+        let state = profile.join(".laminara");
+        std::fs::create_dir_all(&state).unwrap();
+
+        let mut of_x = Hasher::for_algo(HashAlgo::Blake3 as i32).unwrap();
+        of_x.update(b"x");
+        let hash_of_x = of_x.finalize_hex();
+
+        write_file_x(&profile, "mods/ok.jar", b"evil");
+        let mut ledger: Ledger = BTreeMap::new();
+        ledger.insert(
+            "mods/ok.jar".into(),
+            ledger_entry_of(&hash_of_x, FilePolicy::UserWritable as i32, 1),
+        );
+        save_ledger(&state.join(LEDGER_FILE), &ledger).unwrap();
+
+        let reference = reference_of_x();
+        let broken = verify_installed_with_option(&profile, &state, Some(&reference));
+        assert_eq!(
+            broken,
+            vec!["mods/ok.jar".to_string()],
+            "понижение класса не прячет подмену: полная проверка по манифесту"
+        );
+    }
+
+    #[test]
+    fn dropped_ledger_row_forces_full_check() {
+        // Строку выкинули из ledger, файл подменили на диске: сверка в обе
+        // стороны ловит недостающую запись, полная проверка — подмену.
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = tmp.path().join("profile");
+        let state = profile.join(".laminara");
+        std::fs::create_dir_all(&state).unwrap();
+
+        write_file_x(&profile, "mods/ok.jar", b"evil");
+        save_ledger(&state.join(LEDGER_FILE), &BTreeMap::new()).unwrap();
+
+        let reference = reference_of_x();
+        let broken = verify_installed_with_option(&profile, &state, Some(&reference));
+        assert_eq!(
+            broken,
+            vec!["mods/ok.jar".to_string()],
+            "пустой ledger против непустого манифеста — недоверие, полный досмотр"
+        );
+    }
+
+    #[test]
+    fn extra_ledger_row_forces_full_check() {
+        // Лишняя запись — тоже расхождение с эталоном.
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = tmp.path().join("profile");
+        let state = profile.join(".laminara");
+        std::fs::create_dir_all(&state).unwrap();
+
+        let mut of_x = Hasher::for_algo(HashAlgo::Blake3 as i32).unwrap();
+        of_x.update(b"x");
+        let hash_of_x = of_x.finalize_hex();
+
+        write_file_x(&profile, "mods/ok.jar", b"x");
+        write_file_x(&profile, "mods/old.jar", b"x");
+        let mut ledger: Ledger = BTreeMap::new();
+        ledger.insert(
+            "mods/ok.jar".into(),
+            ledger_entry_of(&hash_of_x, FilePolicy::Unspecified as i32, 1),
+        );
+        ledger.insert(
+            "mods/old.jar".into(),
+            ledger_entry_of(&hash_of_x, FilePolicy::Unspecified as i32, 1),
+        );
+        save_ledger(&state.join(LEDGER_FILE), &ledger).unwrap();
+
+        let reference = reference_of_x();
+        let broken = verify_installed_with_option(&profile, &state, Some(&reference));
+        assert_eq!(
+            broken,
+            vec!["mods/old.jar".to_string()],
+            "лишняя строка ledger → недоверие → лишний файл уходит в discard"
+        );
+    }
+
+    #[test]
+    fn honest_ledger_passes_without_full_check() {
+        // Контрольная пара: честный ledger при наличии эталона не переключает
+        // проверку на полный досмотр — файл с содержимым "evil" того же
+        // размера и не-кодовым расширением не хешируется и молчит.
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = tmp.path().join("profile");
+        let state = profile.join(".laminara");
+        std::fs::create_dir_all(&state).unwrap();
+
+        let mut of_x = Hasher::for_algo(HashAlgo::Blake3 as i32).unwrap();
+        of_x.update(b"x");
+        let hash_of_x = of_x.finalize_hex();
+
+        // mods/ok.jar — честный. И второй не-кодовый файл, чьё содержимое
+        // быстрый путь не проверяет: при честном ledger он не ловится.
+        write_file_x(&profile, "mods/ok.jar", b"x");
+        write_file_x(&profile, "config/settings.dat", b"evil");
+        let mut ledger: Ledger = BTreeMap::new();
+        ledger.insert(
+            "mods/ok.jar".into(),
+            ledger_entry_of(&hash_of_x, FilePolicy::Unspecified as i32, 1),
+        );
+        ledger.insert(
+            "config/settings.dat".into(),
+            ledger_entry_of(&hash_of_x, FilePolicy::UserWritable as i32, 4),
+        );
+        save_ledger(&state.join(LEDGER_FILE), &ledger).unwrap();
+
+        let mut reference = reference_of_x();
+        reference.manifest.files.push(ManifestFile {
+            path: "config/settings.dat".into(),
+            object: Some(ObjectRef {
+                hash: Some(Hash {
+                    algo: HashAlgo::Blake3 as i32,
+                    value: hex::decode(&hash_of_x).unwrap(),
+                }),
+                size: 4,
+            }),
+            policy: FilePolicy::UserWritable as i32,
+            ..Default::default()
+        });
+
+        assert!(
+            verify_installed_with_option(&profile, &state, Some(&reference)).is_empty(),
+            "честный ledger совпал с эталоном — быстрый путь, без полного досмотра"
+        );
+    }
+
+    #[test]
+    fn deselected_optional_is_absent_from_reference_without_mismatch() {
+        // Выключенный опционал: его нет в ledger — и не должно быть.
+        // Сверка с эталоном обязана пройти, иначе каждый запуск без
+        // опционалов платил бы полный досмотр.
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = tmp.path().join("profile");
+        let state = profile.join(".laminara");
+        std::fs::create_dir_all(&state).unwrap();
+
+        let mut of_x = Hasher::for_algo(HashAlgo::Blake3 as i32).unwrap();
+        of_x.update(b"x");
+        let hash_of_x = of_x.finalize_hex();
+
+        write_file_x(&profile, "mods/ok.jar", b"x");
+        let mut ledger: Ledger = BTreeMap::new();
+        ledger.insert(
+            "mods/ok.jar".into(),
+            ledger_entry_of(&hash_of_x, FilePolicy::Unspecified as i32, 1),
+        );
+        save_ledger(&state.join(LEDGER_FILE), &ledger).unwrap();
+
+        let mut reference = reference_of_x();
+        reference.manifest.files.push(ManifestFile {
+            path: "mods/opt.jar".into(),
+            object: Some(ObjectRef {
+                hash: Some(Hash {
+                    algo: HashAlgo::Blake3 as i32,
+                    value: hex::decode(&hash_of_x).unwrap(),
+                }),
+                size: 1,
+            }),
+            policy: FilePolicy::Unspecified as i32,
+            ..Default::default()
+        });
+        reference.manifest.features = Some(FeatureModel {
+            groups: vec![FeatureGroup {
+                id: "mods".into(),
+                selection: SelectionType::Multi as i32,
+                options: vec![FeatureOption {
+                    id: "opt".into(),
+                    files: vec!["mods/opt.jar".into()],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        });
+
+        assert!(
+            verify_installed_with_option(&profile, &state, Some(&reference)).is_empty(),
+            "выключенный опционал не должен считаться расхождением"
         );
     }
 

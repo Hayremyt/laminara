@@ -794,11 +794,20 @@ pub async fn launch(state: &Arc<AppState>, profile: String) -> Result<u64, Failu
         .await
         .map_err(|e| player_error("report machine", e))?;
 
-    let broken = state
-        .core
-        .verify_installed(&profile)
-        .await
-        .map_err(|e| player_error(&format!("integrity check failed for {profile}"), e))?;
+    // Эталон из подписанного манифеста: сверка ledger с манифестом не даёт
+    // подделке журнала скрыть подмену файлов от проверки перед запуском.
+    let broken = match state.core.cached_manifest_public(&profile).await {
+        Some(manifest) => state
+            .core
+            .verify_installed_with_manifest(&profile, &manifest)
+            .await
+            .map_err(|e| player_error(&format!("integrity check failed for {profile}"), e))?,
+        None => state
+            .core
+            .verify_installed(&profile)
+            .await
+            .map_err(|e| player_error(&format!("integrity check failed for {profile}"), e))?,
+    };
     if !broken.is_empty() {
         tracing::error!(
             "integrity check failed for {profile}: {} file(s), first: {:?}",

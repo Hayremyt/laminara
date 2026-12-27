@@ -355,6 +355,16 @@ impl Core {
         Ok(body.to_vec())
     }
 
+    /// Кешированный подписанный манифест, если он уже получен в этой сессии.
+    /// Без сети: офлайн-запуск проверяется по кешу, при его отсутствии —
+    /// по ledger без сверки (поведение прежних версий).
+    pub async fn cached_manifest_public(
+        &self,
+        profile: &str,
+    ) -> Option<Arc<VerifiedManifest>> {
+        self.cached_manifest(profile)
+    }
+
     pub async fn verified_manifest(
         &self,
         profile: &str,
@@ -526,6 +536,31 @@ impl Core {
         offload(move || Ok(sync::verify_installed(&profile_dir, &state_dir))).await
     }
 
+    /// Проверка перед запуском с эталоном из подписанного манифеста:
+    /// подделанный ledger не может скрыть подмену файлов.
+    pub async fn verify_installed_with_manifest(
+        &self,
+        profile: &str,
+        manifest: &VerifiedManifest,
+    ) -> Result<Vec<String>, CoreError> {
+        let profile_dir = self.profile_dir(profile);
+        let state_dir = self.state_dir(profile);
+        let selection = self.build_settings(profile).feature_selection;
+        let reference = sync::LedgerReference {
+            manifest: manifest.manifest.clone(),
+            selection,
+            extra_files: Vec::new(),
+        };
+        offload(move || {
+            Ok(sync::verify_installed_with_option(
+                &profile_dir,
+                &state_dir,
+                Some(&reference),
+            ))
+        })
+        .await
+    }
+
     /// Живой контроль liveVerify-групп этой сборки. `None` — следить не за чем.
     pub async fn integrity_watch(
         &self,
@@ -556,15 +591,35 @@ impl Core {
         )
     }
 
+    /// Удаление сломанных файлов. Когда известен подписанный манифест,
+    /// передаём его как эталон: подделанный ledger переключает проверку
+    /// на полный досмотр по манифесту, и подмена не спрячется.
     pub async fn discard_broken(&self, profile: &str, deep: bool) -> Result<u64, CoreError> {
         let profile_dir = self.profile_dir(profile);
         let state_dir = self.state_dir(profile);
         let cas_dir = self.cas_dir();
+        let cached = self
+            .cached_manifest(profile)
+            .map(|manifest| (*manifest).clone());
+        let selection = self.build_settings(profile).feature_selection;
         offload(move || {
+            let reference = cached.map(|manifest| sync::LedgerReference {
+                manifest: manifest.manifest,
+                selection,
+                extra_files: Vec::new(),
+            });
             let broken = if deep {
-                sync::verify_contents(&profile_dir, &state_dir)
+                sync::verify_contents_with_option(
+                    &profile_dir,
+                    &state_dir,
+                    reference.as_ref(),
+                )
             } else {
-                sync::verify_installed(&profile_dir, &state_dir)
+                sync::verify_installed_with_option(
+                    &profile_dir,
+                    &state_dir,
+                    reference.as_ref(),
+                )
             };
             sync::discard_installed(&profile_dir, &state_dir, &cas_dir, &broken)
         })
