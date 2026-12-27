@@ -867,6 +867,7 @@ impl Core {
                 .jvm_tuning
                 .iter()
                 .filter(|a| !a.starts_with("-Xmx") && !a.starts_with("-Xms"))
+                .filter(|a| !carries_untrusted_code(a))
                 .cloned(),
         );
         jvm
@@ -902,6 +903,30 @@ where
 }
 
 pub const AUTHLIB_INJECTOR_NAME: &str = "authlib-injector.jar";
+
+/// Флаги локального jvm_tuning, которые загружают код в JVM или открывают
+/// Attach API. Локальный конфиг настраивает игру (память, GC, -D-свойства),
+/// но не выбирает исполняемый код: такой флаг обходит все проверки разом —
+/// и CAS, и проверку файлов, и живой контроль, и сторож. Легальные флаги
+/// всегда приходят с сервера (профиль запуска и манифест подписаны), их
+/// этот фильтр не касается.
+fn carries_untrusted_code(arg: &str) -> bool {
+    let lower = arg.to_ascii_lowercase();
+    for flag in [
+        "-javaagent",
+        "-agentpath",
+        "-agentlib",
+        "-xbootclasspath",
+        "-xbootclasspath/a",
+        "-xbootclasspath/p",
+    ] {
+        if lower.starts_with(flag) {
+            return true;
+        }
+    }
+    // Дверь Attach закрывать можно, открывать — нет.
+    lower == "-xx:-disableattachmechanism"
+}
 
 fn authlib_from(profile_dir: &Path, fallback: &Path) -> Result<PathBuf, CoreError> {
     let shipped = profile_dir.join(AUTHLIB_INJECTOR_NAME);
@@ -985,6 +1010,65 @@ mod tests {
 
     use super::*;
     use crate::proto::core::v1::FilePolicy;
+
+    #[test]
+    fn jvm_tuning_drops_code_loading_flags() {
+        let tmp = tempfile::tempdir().unwrap();
+        let core = test_core(tmp.path());
+        {
+            let mut next = ClientConfig::clone(&core.config.load());
+            next.jvm_tuning = vec![
+                "-XX:+UseG1GC".into(),
+                "-javaagent:cheat.jar".into(),
+                "-agentpath:C:/evil.dll".into(),
+                "-agentlib:something".into(),
+                "-Xbootclasspath/a:libs.jar".into(),
+                "-XX:-DisableAttachMechanism".into(),
+                "-Duser.language=ru".into(),
+            ];
+            next.save(&core.paths.config_file()).unwrap();
+            core.config.store(Arc::new(next));
+        }
+        let jvm = core.effective_jvm("Survival");
+        assert!(
+            jvm.contains(&"-XX:+UseG1GC".to_string()),
+            "обычные флаги остаются: {jvm:?}"
+        );
+        assert!(
+            jvm.contains(&"-Duser.language=ru".to_string()),
+            "-D-свойства остаются: {jvm:?}"
+        );
+        assert!(
+            jvm.iter().all(|a| !a.contains("javaagent")
+                && !a.contains("agentpath")
+                && !a.contains("agentlib")
+                && !a.starts_with("-Xbootclasspath")
+                && a != "-XX:-DisableAttachMechanism"),
+            "флаги загрузки кода и открытия attach вырезаны: {jvm:?}"
+        );
+        assert!(
+            jvm.iter().any(|a| a.starts_with("-Xmx")),
+            "память управляется лаунчером: {jvm:?}"
+        );
+    }
+
+    #[test]
+    fn jvm_tuning_allows_closing_attach() {
+        // Закрывать дверь можно — фильтр вырезает только открытие.
+        let tmp = tempfile::tempdir().unwrap();
+        let core = test_core(tmp.path());
+        {
+            let mut next = ClientConfig::clone(&core.config.load());
+            next.jvm_tuning = vec!["-XX:+DisableAttachMechanism".into()];
+            next.save(&core.paths.config_file()).unwrap();
+            core.config.store(Arc::new(next));
+        }
+        let jvm = core.effective_jvm("Survival");
+        assert!(
+            jvm.contains(&"-XX:+DisableAttachMechanism".to_string()),
+            "плюс-версия легальна: {jvm:?}"
+        );
+    }
 
     fn test_core(tmp: &Path) -> Core {
         let key = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
