@@ -261,6 +261,38 @@ static void guard_trusted_class_add(const char *prefix) {
 /* blake3 файла + размер против ожидаемых. 0 — не совпало. */
 static int nested_verify_file(const char *path, const char *hash_hex, const char *size_str);
 
+/* Локация после срезания схемы и декодирования → путь для fopen.
+ * POSIX-путь ("/tmp/…", "/Users/…") начинается с '/' и остаётся как есть.
+ * Windows: "file:/C:/…" и "file:///C:/…" дают "/C:/…", а MSVCRT трактует
+ * ведущий слэш как корень ТЕКУЩЕГО диска ("\C:\Users\…" — файла там нет,
+ * sqlite-jdbc из temp получал file-outside-manifest): срезаем слэш перед
+ * буквой диска. Двойной слэш ("//C:/…") уже схлопнут циклом; финальная
+ * проверка ловит оставшийся "/X:/" в любой из форм. */
+static void location_to_abspath(const char *decoded, char *abspath, size_t cap) {
+    size_t dl = strlen(decoded);
+    size_t w = 0;
+    if (dl > 0 && decoded[0] != '/' && w + 1 < cap) {
+        abspath[w++] = '/';
+    }
+    for (const char *q = decoded; *q != '\0' && w + 1 < cap; q++) {
+        char c = *q;
+#ifdef _WIN32
+        if (w == 1 && abspath[0] == '/' && c == '/'
+            && q + 1 < decoded + dl && isalpha((unsigned char) q[1])) {
+            continue;
+        }
+#endif
+        abspath[w++] = c;
+    }
+    abspath[w] = '\0';
+#ifdef _WIN32
+    if (w >= 3 && abspath[0] == '/' && isalpha((unsigned char) abspath[1])
+        && abspath[2] == ':') {
+        memmove(abspath, abspath + 1, w); /* w байтов включая завершающий '\0' */
+    }
+#endif
+}
+
 /* Файл — легитимный извлечённый jar-in-jar? Решает СОДЕРЖИМОЕ, имя не
  * участвует вовсе: temp-копии переименовываются непредсказуемо
  * ("gadgetsngizmos-sqlite-jdbc-<случайное>.jar"), а подделать имя —
@@ -574,25 +606,8 @@ static int guard_location_trusted(const char *loc) {
      * хвосту. Решает содержимое: blake3 против подписанных модов. fopen
      * требует абсолютный путь в оригинальном регистре — берём decoded. */
     char abspath[4096];
-    size_t dl2 = strlen(decoded);
-    size_t w = 0;
-    const char *q = decoded;
-    if (dl2 > 0 && decoded[0] != '/') {
-        abspath[w++] = '/';
-    }
-    for (; *q != '\0' && w + 1 < sizeof(abspath); q++) {
-        char c = *q;
-#ifdef _WIN32
-        if (w == 1 && abspath[0] == '/' && c == '/'
-            && q + 1 < decoded + dl2 && isalpha((unsigned char) q[1])) {
-            continue;
-        }
-#endif
-        abspath[w++] = c;
-    }
-    abspath[w] = '\0';
-    if (nested_jar_known(abspath)) return 1;
-    return 0;
+    location_to_abspath(decoded, abspath, sizeof(abspath));
+    return nested_jar_known(abspath);
 }
 
 /* --- сокет: отправка строки (с завершающим \n, без рекурсии) --- */
@@ -930,24 +945,7 @@ guard_class_hook(jvmtiEnv *jvmti, JNIEnv *jni, jclass class_being_redefined,
                  * слэш восстановим, Windows-drive "/c:/..." — в "C:/...". */
                 if (!ok) {
                     char abspath[4096];
-                    size_t dl2 = strlen(decoded);
-                    size_t w = 0;
-                    const char *q = decoded;
-                    if (dl2 > 0 && decoded[0] != '/') {
-                        abspath[w++] = '/';
-                    }
-                    for (; *q != '\0' && w + 1 < sizeof(abspath); q++) {
-                        char c = *q;
-#ifdef _WIN32
-                        /* "/c:/..." из file:///C:/... — вернуть "C:/..." */
-                        if (w == 1 && abspath[0] == '/' && c == '/'
-                            && q + 1 < decoded + dl2 && isalpha((unsigned char) q[1])) {
-                            continue;
-                        }
-#endif
-                        abspath[w++] = c;
-                    }
-                    abspath[w] = '\0';
+                    location_to_abspath(decoded, abspath, sizeof(abspath));
                     if (nested_jar_known(abspath)) ok = 1;
                 }
                 if (ok) {
