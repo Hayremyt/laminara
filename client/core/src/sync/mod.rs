@@ -1779,12 +1779,15 @@ fn plan_immutable(
     };
     if writable {
         // Раскладка записываемыми копиями: читать нельзя только на слово —
-        // решает содержимое. Совпало (размер + blake3) → Skip, иначе
-        // перекачиваем опубликованную версию поверх правок.
-        if dest_meta.len() == size
-            && previous.is_some_and(|entry| {
-                entry.placement == Placement::Copy && entry.object_hash == hex && !entry.released
-            })
+        // решает содержимое. Файл, разложенный старым лаунчером как read-only
+        // хардлинк, обязан переразложиться в копию даже при верном содержимом
+        // (Skip сохранит хардлинк, и мод снова упрётся в read-only). Skip
+        // только для уже-копии с верным содержимым.
+        let already_copy = previous.is_some_and(|entry| {
+            entry.placement == Placement::Copy && entry.object_hash == hex && !entry.released
+        });
+        if already_copy
+            && dest_meta.len() == size
             && file_matches_with(dest, hash.algo, hex, Some(size), on_bytes)?
         {
             return Ok(Action::Skip);
