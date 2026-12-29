@@ -820,6 +820,21 @@ impl Core {
         Ok(())
     }
 
+    /// Снимает блокировку версии: после рестарта помеченная «не предлагать»
+    /// версия обязана получить второй шанс — иначе одна осечка helper'а
+    /// (антивирус держал exe дольше окна ретраев) навсегда оставляет
+    /// игрока на старой версии, и фиксы к нему не доезжают.
+    pub fn forget_stale_update(&self, version: &str) {
+        let mut next = ClientConfig::clone(&self.config.load());
+        if next.stale_update.as_deref() != Some(version) {
+            return;
+        }
+        next.stale_update = None;
+        if next.save(&self.paths.config_file()).is_ok() {
+            self.config.store(Arc::new(next));
+        }
+    }
+
     pub fn build_settings(&self, profile: &str) -> crate::config::BuildSettings {
         self.config
             .load()

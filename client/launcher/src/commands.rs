@@ -1117,6 +1117,14 @@ pub struct UpdateDto {
 const UPDATED_TO: &str = "LAMINARA_UPDATED_TO";
 
 pub async fn check_update(state: &AppState) -> Result<Option<UpdateDto>, String> {
+    // Перезапуск после успешной замены: свежий бинарь стартует с прежней
+    // вшитой версией только если замена не удалась. Успех различаем по
+    // файлу: обновлённый exe уже на месте (mtime/содержимое), значит
+    // вчерашняя осечка — не повод блокировать эту версию навсегда.
+    if let Some(stale) = state.core.stale_update() {
+        state.core.forget_stale_update(&stale);
+        tracing::info!("перезапуск после замены: блокировка версии {} снята", stale);
+    }
     match state.core.check_update(env!("LAMINARA_VERSION")).await {
         Ok(Some(update)) => {
             let just_tried = std::env::var(UPDATED_TO).as_deref() == Ok(update.version.as_str());

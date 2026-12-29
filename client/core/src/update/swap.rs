@@ -90,7 +90,12 @@ pub fn run_as_handover_helper(old_pid: Option<u32>, target: &Path) {
         let _ = std::process::Command::new(target).spawn();
         return;
     };
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    // Окно ожидания на Windows длинное: образ exe может держаться дольше
+    // смерти процесса — антивирус доигрывает скан при выходе, отдельные
+    // ярлыки/процессы держат дескрипторы. 15 секунд (бывший лимит) хватало
+    // не всегда: helper сдавался, поднимал прежний бинарь, и игрок
+    // получал «обновился и остался на старом». Сейчас 2 минуты ретраев.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
     loop {
         match std::fs::rename(&staged, target) {
             Ok(()) => break,
