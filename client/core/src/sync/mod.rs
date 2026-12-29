@@ -873,6 +873,9 @@ struct PlanItem {
     executable: bool,
     action: Action,
     released: bool,
+    /// Раскладка записываемой копией вместо read-only хардлинка
+    /// (манифест: writable_files).
+    writable: bool,
 }
 
 pub struct SyncPlan<'a> {
@@ -961,6 +964,7 @@ fn prepare_sync(
         current_paths.insert(file.path.clone());
 
         checks.start(&file.path);
+        let writable_files = manifest.writable_files;
         let (action, released) = match policy {
             FilePolicy::UserWritable => plan_user_writable(&dest, previous.get(&file.path)),
             _ => (
@@ -972,6 +976,7 @@ fn prepare_sync(
                     &dest,
                     file.executable,
                     previous.get(&file.path),
+                    writable_files,
                     |bytes| checks.advance(bytes),
                 )?,
                 false,
@@ -992,6 +997,7 @@ fn prepare_sync(
             executable: file.executable,
             action,
             released,
+            writable: writable_files && policy != FilePolicy::UserWritable,
         });
     }
 
@@ -1184,8 +1190,15 @@ pub async fn sync(
                 (Placement::Copy, item.released || existing.is_some())
             }
             Action::Link => {
-                let placement =
-                    materialize_immutable(profile_dir, &cas_path, &item.dest, item.executable)?;
+                let placement = if item.writable {
+                    // writable_files: копия с правами записи вместо read-only
+                    // хардлинка. Проверки целостности сохраняются; запись через
+                    // хардлинк портила бы общий объект CAS — потому копия.
+                    materialize_writable(profile_dir, &cas_path, &item.dest, item.executable)?;
+                    Placement::Copy
+                } else {
+                    materialize_immutable(profile_dir, &cas_path, &item.dest, item.executable)?
+                };
                 linked += 1;
                 (placement, false)
             }
@@ -1329,12 +1342,14 @@ fn ledger_matches_manifest(ledger: &Ledger, expected: &LedgerReference) -> bool 
     true
 }
 
-/// Запись для проверки, построенная из подписанного манифеста.
+/// Ожидаемая запись эталона: путь → хеш/размер/класс + раскладка.
 struct ExpectedEntry {
     hash: String,
     algo: i32,
     size: u64,
     class: i32,
+    /// Записываемая копия (writable_files): read-only бит не требуется.
+    copy: bool,
 }
 
 fn verify(
@@ -1404,6 +1419,7 @@ fn manifest_entries(expected: &LedgerReference) -> HashMap<String, ExpectedEntry
                 algo: hash.algo,
                 size: object.size,
                 class: file.policy,
+                copy: expected.manifest.writable_files,
             },
         );
     }
@@ -1435,9 +1451,11 @@ fn is_broken_against(
         Ok(meta) if meta.file_type().is_symlink() => true,
         Ok(meta) if !meta.is_file() => true,
         Ok(meta) => {
+            // writable_files: копия лежит с правами записи — read-only бит
+            // не требуется, содержимое проверяется как обычно.
             !(meta.is_file()
                 && !safety::is_link(&meta)
-                && is_read_only(&meta)
+                && (entry.copy || is_read_only(&meta))
                 && (entry.size == 0 || meta.len() == entry.size)
                 && (!(hash_contents || carries_code(path))
                     || content_matches(&target, &ledger_entry)))
@@ -1459,6 +1477,7 @@ fn verify_by_ledger(profile_dir: &Path, ledger: &Ledger, hash_contents: bool) ->
             algo: entry.algo,
             size: entry.size,
             class: entry.class,
+            copy: entry.placement == Placement::Copy,
         };
         if is_broken_against(profile_dir, path, &expected, hash_contents) {
             broken.push(path.clone());
@@ -1751,12 +1770,27 @@ fn plan_immutable(
     dest: &Path,
     executable: bool,
     previous: Option<&OwnedEntry>,
+    writable: bool,
     on_bytes: impl FnMut(u64) -> Result<(), CoreError>,
 ) -> Result<Action, CoreError> {
     let cas_path = cas_dir.join(object_key(hash.algo, &hash.value)?);
     let Some(dest_meta) = safety::regular_metadata(dest)? else {
         return Ok(Action::Link);
     };
+    if writable {
+        // Раскладка записываемыми копиями: читать нельзя только на слово —
+        // решает содержимое. Совпало (размер + blake3) → Skip, иначе
+        // перекачиваем опубликованную версию поверх правок.
+        if dest_meta.len() == size
+            && previous.is_some_and(|entry| {
+                entry.placement == Placement::Copy && entry.object_hash == hex && !entry.released
+            })
+            && file_matches_with(dest, hash.algo, hex, Some(size), on_bytes)?
+        {
+            return Ok(Action::Skip);
+        }
+        return Ok(Action::Link);
+    }
     if !is_read_only(&dest_meta) || dest_meta.len() != size {
         return Ok(Action::Link);
     }
@@ -2929,6 +2963,90 @@ mod tests {
         assert!(
             verify_installed(&profile, &state).is_empty(),
             "не-код сверяется только по размеру"
+        );
+    }
+
+    #[test]
+    fn writable_files_copy_is_valid_but_tampering_is_caught() {
+        // writable_files: файл лежит записываемой копией (Placement::Copy) —
+        // read-only бит не требуется, содержимое проверяется как обычно.
+        // Подмена (тот же размер) по-прежнему ловится по хешу.
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = tmp.path().join("profile");
+        let state = profile.join(".laminara");
+        std::fs::create_dir_all(&state).unwrap();
+
+        let mut of_x = Hasher::for_algo(HashAlgo::Blake3 as i32).unwrap();
+        of_x.update(b"x");
+        let hash_of_x = of_x.finalize_hex();
+
+        let target = profile.join("mods/ok.jar");
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, b"x").unwrap();
+        // записываемая копия: НЕ read-only
+        set_mode(&target, 0o644);
+
+        let mut ledger: Ledger = BTreeMap::new();
+        ledger.insert(
+            "mods/ok.jar".into(),
+            OwnedEntry {
+                object_hash: hash_of_x.clone(),
+                class: FilePolicy::Unspecified as i32,
+                placement: Placement::Copy,
+                released: false,
+                size: 1,
+                algo: HashAlgo::Blake3 as i32,
+            },
+        );
+        save_ledger(&state.join(LEDGER_FILE), &ledger).unwrap();
+
+        assert!(
+            verify_installed(&profile, &state).is_empty(),
+            "записываемая копия с верным содержимым — не битая"
+        );
+
+        // подмена того же размера ловится: jar — carries_code, хеш сверяется
+        std::fs::write(&target, b"y").unwrap();
+        let broken = verify_installed(&profile, &state);
+        assert_eq!(broken, vec!["mods/ok.jar".to_string()]);
+    }
+
+    #[test]
+    fn writable_files_config_of_same_size_survives_launch_check() {
+        // Мод перезаписал конфиг (не код) того же размера: в writable-режиме
+        // это не битость — игра запускается, синк при следующем старте
+        // восстановит опубликованную версию.
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = tmp.path().join("profile");
+        let state = profile.join(".laminara");
+        std::fs::create_dir_all(&state).unwrap();
+
+        let mut of_x = Hasher::for_algo(HashAlgo::Blake3 as i32).unwrap();
+        of_x.update(b"x");
+        let hash_of_x = of_x.finalize_hex();
+
+        let target = profile.join("config/mod.toml");
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, b"y").unwrap();
+        set_mode(&target, 0o644);
+
+        let mut ledger: Ledger = BTreeMap::new();
+        ledger.insert(
+            "config/mod.toml".into(),
+            OwnedEntry {
+                object_hash: hash_of_x.clone(),
+                class: FilePolicy::Unspecified as i32,
+                placement: Placement::Copy,
+                released: false,
+                size: 1,
+                algo: HashAlgo::Blake3 as i32,
+            },
+        );
+        save_ledger(&state.join(LEDGER_FILE), &ledger).unwrap();
+
+        assert!(
+            verify_installed(&profile, &state).is_empty(),
+            "правка мода в конфиге того же размера не должна блокировать запуск"
         );
     }
 

@@ -37,6 +37,12 @@ type Settings struct {
 	Enforced        []string `json:"enforced"`
 	VerifyExclusion []string `json:"verifyExclusion"`
 	LiveVerify      []string `json:"liveVerify"`
+	// ReadOnly — раскладка файлов у клиента (по умолчанию true): неизменяемые
+	// файлы лежат read-only хардлинками в общий кеш. false — записываемыми
+	// копиями: моды и игра могут писать в файлы сборки, проверки целостности
+	// сохраняются, но места на диске нужно примерно вдвое больше. Отсутствие
+	// поля = true.
+	ReadOnly *bool `json:"readOnly,omitempty"`
 	// GuardTrustedClasses — страховочные префиксы имён классов для сторожа
 	// (см. settings_validate.go и docs/builds/settings.mdx). Запасной
 	// вариант: платформенные кейсы чинятся кодом агента.

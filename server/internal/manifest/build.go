@@ -260,6 +260,7 @@ func (b *Builder) BuildPlatform(ctx context.Context, sources Sources, settingsRo
 		LiveVerify:           settings.LiveVerify,
 		GuardTrustedClasses:  settings.GuardTrustedClasses,
 		Guard:                guardProtoFrom(settings.Guard),
+		WritableFiles:        settings.ReadOnly != nil && !*settings.ReadOnly,
 		DirectoryHints:       directoryHints,
 		ServerAddress:        settings.ServerAddress,
 		Tagline:              settings.Tagline,
