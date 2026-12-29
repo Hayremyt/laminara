@@ -1117,28 +1117,18 @@ pub struct UpdateDto {
 const UPDATED_TO: &str = "LAMINARA_UPDATED_TO";
 
 pub async fn check_update(state: &AppState) -> Result<Option<UpdateDto>, String> {
-    // Перезапуск после успешной замены: свежий бинарь стартует с прежней
-    // вшитой версией только если замена не удалась. Успех различаем по
-    // файлу: обновлённый exe уже на месте (mtime/содержимое), значит
-    // вчерашняя осечка — не повод блокировать эту версию навсегда.
+    // Окно обновления зависит ТОЛЬКО от факта «сервер отдал версию новее
+    // вшитой» — не от того, где лежит exe и заменялся ли он в прошлый раз.
+    // Осечка замены (антивирус держал файл, ярлык занял путь) не делает
+    // обновление недоступным: при каждом старте лаунчер снова пробует.
+    // Для «обязательно к установке» (mandatory/can_install) обновление
+    // ставится само; для обычного — баннер можно закрыть до рестарта.
     if let Some(stale) = state.core.stale_update() {
         state.core.forget_stale_update(&stale);
-        tracing::info!("перезапуск после замены: блокировка версии {} снята", stale);
+        tracing::info!("блокировка версии {} снята — пробую обновить снова", stale);
     }
     match state.core.check_update(env!("LAMINARA_VERSION")).await {
         Ok(Some(update)) => {
-            let just_tried = std::env::var(UPDATED_TO).as_deref() == Ok(update.version.as_str());
-            if just_tried || state.core.stale_update().as_deref() == Some(update.version.as_str()) {
-                if just_tried {
-                    tracing::warn!(
-                        "the update to {} left the launcher on {}, not offering it again",
-                        update.version,
-                        env!("LAMINARA_VERSION")
-                    );
-                    let _ = state.core.remember_stale_update(&update.version);
-                }
-                return Ok(None);
-            }
             tracing::info!("launcher update available: {}", update.version);
             Ok(Some(UpdateDto {
                 version: update.version,
