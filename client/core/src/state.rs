@@ -820,6 +820,21 @@ impl Core {
         Ok(())
     }
 
+    /// Номер последнего успешно установленного релиза лаунчера. Обновление
+    /// предлагается только если серверный номер не равен ему: вшитая версия
+    /// шаблона не меняется при перепубликации релиза под тем же номером.
+    pub fn installed_release(&self) -> Option<String> {
+        self.config.load().installed_release.clone()
+    }
+
+    pub fn remember_installed_release(&self, version: &str) -> Result<(), CoreError> {
+        let mut next = ClientConfig::clone(&self.config.load());
+        next.installed_release = Some(version.to_string());
+        next.save(&self.paths.config_file())?;
+        self.config.store(Arc::new(next));
+        Ok(())
+    }
+
     /// Снимает блокировку версии: после рестарта помеченная «не предлагать»
     /// версия обязана получить второй шанс — иначе одна осечка helper'а
     /// (антивирус держал exe дольше окна ретраев) навсегда оставляет
@@ -1107,6 +1122,7 @@ mod tests {
                 default_memory_mb: 4096,
                 build_settings: std::collections::HashMap::new(),
                 stale_update: None,
+                installed_release: None,
                 game_console: false,
                 guard: crate::config::GuardSettings::default(),
             },

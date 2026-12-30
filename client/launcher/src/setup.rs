@@ -219,6 +219,7 @@ fn load_or_bootstrap(paths: &LaminaraPaths, data_dir: &Path) -> Result<ClientCon
         default_memory_mb: 4096,
         build_settings: std::collections::HashMap::new(),
         stale_update: None,
+        installed_release: None,
         game_console: false,
         guard: Default::default(),
     };

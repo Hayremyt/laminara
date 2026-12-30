@@ -1117,18 +1117,24 @@ pub struct UpdateDto {
 const UPDATED_TO: &str = "LAMINARA_UPDATED_TO";
 
 pub async fn check_update(state: &AppState) -> Result<Option<UpdateDto>, String> {
-    // Окно обновления зависит ТОЛЬКО от факта «сервер отдал версию новее
-    // вшитой» — не от того, где лежит exe и заменялся ли он в прошлый раз.
-    // Осечка замены (антивирус держал файл, ярлык занял путь) не делает
-    // обновление недоступным: при каждом старте лаунчер снова пробует.
-    // Для «обязательно к установке» (mandatory/can_install) обновление
-    // ставится само; для обычного — баннер можно закрыть до рестарта.
+    // Окно обновления зависит ТОЛЬКО от факта «сервер отдал номер релиза,
+    // который клиент ещё не ставил». Осечка замены (антивирус держал файл)
+    // не глушит предложение навсегда — при следующем старте пробуем снова.
+    //
+    // Вшитая версия шаблона для сравнения не годится: сервер публикует
+    // релизы одним номером (launcher build 2.6.13), а VERSION-файл исходников
+    // может не двигаться — вшитая остаётся «2.6.5» при любом числе публикаций.
+    // Сравнение с вшитой давало бесконечный цикл: клиент вечно «обновлялся»
+    // на один и тот же артефакт. Поэтому храним installed_release — номер
+    // последнего успешно поставленного релиза — и предлагаем обновление
+    // только если серверный номер не равен ему.
     if let Some(stale) = state.core.stale_update() {
         state.core.forget_stale_update(&stale);
         tracing::info!("блокировка версии {} снята — пробую обновить снова", stale);
     }
+    let installed = state.core.installed_release();
     match state.core.check_update(env!("LAMINARA_VERSION")).await {
-        Ok(Some(update)) => {
+        Ok(Some(update)) if Some(update.version.as_str()) != installed.as_deref() => {
             tracing::info!("launcher update available: {}", update.version);
             Ok(Some(UpdateDto {
                 version: update.version,
@@ -1137,6 +1143,10 @@ pub async fn check_update(state: &AppState) -> Result<Option<UpdateDto>, String>
                 can_install: update.can_install,
                 blocked_reason: update.blocked_reason,
             }))
+        }
+        Ok(Some(update)) => {
+            tracing::info!("release {} already installed", update.version);
+            Ok(None)
         }
         Ok(None) => Ok(None),
         Err(e) => {
@@ -1175,6 +1185,10 @@ pub async fn apply_update(
             tracing::info!("launcher updated, the helper will relaunch it");
         }
     }
+    // Релиз принят к установке: запоминаем номер. Сравнение при следующем
+    // check_update идёт с ним, а не с вшитой версией шаблона — иначе
+    // перепубликация релиза под тем же номером давала бесконечный цикл.
+    let _ = state.core.remember_installed_release(&version);
     crate::ui::quit();
     Ok(())
 }
