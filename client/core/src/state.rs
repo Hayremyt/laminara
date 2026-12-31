@@ -930,9 +930,17 @@ pub const AUTHLIB_INJECTOR_NAME: &str = "authlib-injector.jar";
 /// запуска и манифест подписаны), их этот фильтр не касается.
 fn carries_untrusted_code(arg: &str) -> bool {
     let lower = arg.to_ascii_lowercase();
+    // Любой аргумент НЕ-флаг выкидывается: легитимные JVM-опции всегда
+    // начинаются с '-'; голый путь в jvm_tuning — это source-file mode
+    // (JVM компилирует и запускает .java), либо аргумент программы после
+    // терминального флага. Универсальное правило закрывает и спутники
+    // будущих терминальных опций.
+    if !arg.starts_with('-') {
+        return true;
+    }
     // @argfile и -XX:VMOptionsFile= подсовывают произвольные опции из файла,
-    // -jar/-m/--module — запускают чужой код: всё, что идёт в argv после
-    // них, становится аргументами программы, а не JVM.
+    // -jar/-m/--module/--source — запускают чужой код: всё, что идёт в argv
+    // после них, становится аргументами программы, а не JVM.
     if lower.starts_with('@') {
         return true;
     }
@@ -948,9 +956,12 @@ fn carries_untrusted_code(arg: &str) -> bool {
         "-djava.library.path",
         "-cp",
         "-classpath",
+        "--class-path",
         "--module",
+        "--module-path",
         "--upgrade-module-path",
         "--patch-module",
+        "--source",
     ] {
         if lower.starts_with(flag) {
             return true;
@@ -1076,6 +1087,11 @@ mod tests {
                 "-Djava.library.path=C:/evil".into(),
                 "-cp".into(),
                 "-classpath".into(),
+                "--class-path".into(),
+                "--source".into(),
+                "17".into(),
+                "C:/cheat.java".into(),
+                "cheat.java".into(),
             ];
             next.save(&core.paths.config_file()).unwrap();
             core.config.store(Arc::new(next));
@@ -1102,9 +1118,13 @@ mod tests {
                 && !a.to_ascii_lowercase().starts_with("-djava.library.path")
                 && !a.starts_with("-cp")
                 && !a.starts_with("-classpath")
+                && !a.starts_with("--class-path")
+                && !a.starts_with("--source")
                 && !a.starts_with("--module")
                 && !a.starts_with("--upgrade-module-path")
                 && !a.starts_with("--patch-module")
+                && !a.starts_with("17")
+                && !a.contains("cheat.java")
                 && a != "-jar"
                 && a != "-m"
                 && a != "-p"

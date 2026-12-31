@@ -98,6 +98,11 @@ pub(crate) fn game_command(input: &LaunchInputs) -> Result<tokio::process::Comma
     });
     let mut command = crate::process::async_command(&argv[0]);
     command.args(&argv[1..]).current_dir(game_dir);
+    // JAVA_TOOL_OPTIONS/JDK_JAVA_OPTIONS/_JAVA_OPTIONS применяются JVM
+    // до argv — -javaagent оттуда минует фильтр jvm_tuning и попадает в
+    // premain раньше handshake сторожа. LD_PRELOAD/DYLD_INSERT_LIBRARIES —
+    // тот же класс на нативном уровне. Игровой процесс их не наследует.
+    crate::process::scrub_environment(&mut command);
     // Игра не переживает лаунчер: ни закрытие окна, ни панику, ни SIGKILL.
     lifecycle::configure(&mut command);
     Ok(command)
@@ -168,9 +173,10 @@ pub fn build_argv(input: &LaunchInputs) -> Vec<String> {
     if input.guard.agent {
         if let Some(agent) = input.guard_agent {
             argv.push(format!(
-                "-agentpath:{}=port={},mode=enforce",
+                "-agentpath:{}=port={},mode=enforce,log={}",
                 agent.path.to_string_lossy(),
-                agent.port
+                agent.port,
+                guard::log_path().to_string_lossy()
             ));
         }
     }

@@ -68,6 +68,7 @@
 /* --- журнал агента: %TEMP%/laminara-guard.log (нативный stderr игры в
  * launcher.log не попадает, а разбираться надо по файлу) --- */
 static FILE *GUARD_LOG = NULL;
+static char GUARD_LOG_PATH[1024] = ""; /* опция log=<путь> из -agentpath */
 static void glog(const char *fmt, ...) {
     if (GUARD_LOG == NULL) return;
     time_t now = time(NULL);
@@ -80,6 +81,39 @@ static void glog(const char *fmt, ...) {
     va_end(ap);
     fputc('\n', GUARD_LOG);
     fflush(GUARD_LOG);
+}
+
+/* Открыть журнал агента. Путь приходит опцией log=<путь> из -agentpath
+ * (лаунчер знает свой temp_dir, на macOS $TMPDIR != /tmp — раньше хвост в
+ * crash-репорте искался не там, где писал агент). Без опции — прежний
+ * дефолт. Раз в прогон больше 4 МБ — переносим в .old: агент аппендится
+ * на каждом запуске игры без ограничения роста. */
+static void guard_open_log(void) {
+    char path[1056];
+    if (GUARD_LOG_PATH[0] != '\0') {
+        snprintf(path, sizeof(path), "%s", GUARD_LOG_PATH);
+    } else {
+#ifdef _WIN32
+        char tmpdir[MAX_PATH];
+        if (GetTempPathA(MAX_PATH, tmpdir) <= 0) return;
+        snprintf(path, sizeof(path), "%slaminara-guard.log", tmpdir);
+#else
+        snprintf(path, sizeof(path), "/tmp/laminara-guard.log");
+#endif
+    }
+    FILE *probe = fopen(path, "rb");
+    if (probe != NULL) {
+        long size = 0;
+        if (fseek(probe, 0, SEEK_END) == 0) size = ftell(probe);
+        fclose(probe);
+        if (size > 4L * 1024L * 1024L) {
+            char oldp[1088];
+            snprintf(oldp, sizeof(oldp), "%s.old", path);
+            remove(oldp);
+            rename(path, oldp);
+        }
+    }
+    GUARD_LOG = fopen(path, "a");
 }
 
 static jvmtiEnv *GUARD_JVMTI = NULL;
@@ -475,6 +509,32 @@ typedef enum {
     STACK_UNTRUSTED = 2  /* в стеке код из недоверенного источника */
 } stack_verdict_t;
 
+/* Имя класса (из JVMTI-сигнатуры "Lpkg/Class;") под страховочным
+ * префиксом манифеста? Раньше проверка жила только в PD-ветке хука, а
+ * провенанс стека (guard_class_location_trusted) её не звал — политика
+ * расходилась: классы из guardTrustedClasses в стеке считались
+ * недоверенными. */
+static int class_signature_prefix_known(jvmtiEnv *jvmti, jclass cls) {
+    char *sig = NULL;
+    if ((*jvmti)->GetClassSignature(jvmti, cls, &sig, NULL) != JVMTI_ERROR_NONE
+        || sig == NULL) {
+        return 0;
+    }
+    int ok = 0;
+    size_t n = strlen(sig);
+    if (n >= 3 && sig[0] == 'L' && sig[n - 1] == ';') {
+        char name[1024];
+        size_t m = n - 2;
+        if (m < sizeof(name)) {
+            memcpy(name, sig + 1, m);
+            name[m] = '\0';
+            ok = class_prefix_known(name);
+        }
+    }
+    (*jvmti)->Deallocate(jvmti, (unsigned char *) sig);
+    return ok;
+}
+
 /* CodeSource класса доверенный? (манифест или jrt:) */
 static int guard_class_location_trusted(JNIEnv *jni, jclass cls) {
     if ((*jni)->PushLocalFrame(jni, 16) != 0) return 0;
@@ -516,6 +576,7 @@ static int guard_class_location_trusted(JNIEnv *jni, jclass cls) {
         }
     }
     if ((*jni)->ExceptionCheck(jni)) (*jni)->ExceptionClear(jni);
+    if (!ok) ok = class_signature_prefix_known(GUARD_JVMTI, cls);
     (*jni)->PopLocalFrame(jni, NULL);
     return ok;
 }
@@ -1000,24 +1061,15 @@ guard_class_hook(jvmtiEnv *jvmti, JNIEnv *jni, jclass class_being_redefined,
 jint laminara_agent_onload(JavaVM *vm, char *options) {
     GUARD_VM = vm;
 
-#ifdef _WIN32
-    char tmpdir[MAX_PATH];
-    if (GetTempPathA(MAX_PATH, tmpdir) > 0) {
-        char logpath[MAX_PATH];
-        snprintf(logpath, sizeof(logpath), "%slaminara-guard.log", tmpdir);
-        GUARD_LOG = fopen(logpath, "a");
-    }
-#else
-    GUARD_LOG = fopen("/tmp/laminara-guard.log", "a");
-#endif
-    glog("=== OnLoad, опции агента: %s", options != NULL ? options : "(нет)");
-
     if (options != NULL) {
+        /* Разбираем копию: strtok портит строку, а её ещё печатаем в лог. */
+        char opts[2048];
+        snprintf(opts, sizeof(opts), "%s", options);
         char *ctx = NULL;
 #ifdef _WIN32
-        char *tok = strtok_s(options, ",", &ctx);
+        char *tok = strtok_s(opts, ",", &ctx);
 #else
-        char *tok = strtok_r(options, ",", &ctx);
+        char *tok = strtok_r(opts, ",", &ctx);
 #endif
         while (tok != NULL) {
             if (strncmp(tok, "port=", 5) == 0) {
@@ -1025,6 +1077,9 @@ jint laminara_agent_onload(JavaVM *vm, char *options) {
             } else if (strncmp(tok, "mode=", 5) == 0) {
                 strncpy(GUARD_MODE, tok + 5, sizeof(GUARD_MODE) - 1);
                 GUARD_MODE[sizeof(GUARD_MODE) - 1] = '\0';
+            } else if (strncmp(tok, "log=", 4) == 0) {
+                strncpy(GUARD_LOG_PATH, tok + 4, sizeof(GUARD_LOG_PATH) - 1);
+                GUARD_LOG_PATH[sizeof(GUARD_LOG_PATH) - 1] = '\0';
             }
 #ifdef _WIN32
             tok = strtok_s(NULL, ",", &ctx);
@@ -1033,6 +1088,8 @@ jint laminara_agent_onload(JavaVM *vm, char *options) {
 #endif
         }
     }
+    guard_open_log();
+    glog("=== OnLoad, опции агента: %s", options != NULL ? options : "(нет)");
     if (GUARD_PORT <= 0) return JNI_OK; /* без порта сторож молчит */
 
     guard_lock_init();

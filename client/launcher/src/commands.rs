@@ -890,10 +890,17 @@ pub async fn player_face(state: &AppState) -> Result<Option<String>, String> {
 
 pub async fn send_launcher_log(state: &AppState) -> Result<String, String> {
     let path = crate::logging::log_file(&state.log_dir);
-    let log = crate::logging::tail(&path, crate::setup::REPORT_LOG_BYTES).map_err(|error| {
+    let mut log = crate::logging::tail(&path, crate::setup::REPORT_LOG_BYTES).map_err(|error| {
         tracing::warn!(%error, path = %path.display(), "журнал лаунчера не прочитался");
         "Журнал лаунчера не прочитался".to_string()
     })?;
+    // Кнопка «отправить журнал» раньше не включала хвост сторожа — самый
+    // информативный лог инцидентов; добавляем его так же, как в crash-репорт.
+    let guard_log = laminara_core::launch::guard::log_tail(crate::setup::REPORT_LOG_BYTES);
+    if !guard_log.is_empty() {
+        log.push_str("\n--- laminara-guard.log ---\n");
+        log.push_str(&guard_log);
+    }
     state
         .core
         .report_launcher_log(log)

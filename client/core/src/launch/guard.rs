@@ -37,21 +37,38 @@ const GUARD_NAME: &str = if cfg!(windows) {
 /// Путь агента внутри профиля — в структуре библиотек, рядом с jar'ами.
 const GUARD_DIR: &str = "libraries/laminara/guard";
 
-/// Хвост журнала сторожа (%TEMP%/laminara-guard.log, на Unix — /tmp):
-/// самый жирный диагностический лог (все хуки, локации, недоверенные
-/// кадры) раньше никуда не попадал — ни в crash-репорт, ни в кнопку
-/// журналов. Читаем последние N байт, если файл есть.
+/// Путь журнала сторожа. Один и тот же для лаунчера (хвост в crash-репорт
+/// и кнопку «отправить журнал») и агента (опция `log=` в `-agentpath`):
+/// раньше агент писал жёстко в %TEMP% / /tmp, а macOS-овский `env::temp_dir`
+/// указывает в $TMPDIR (/var/folders/…) — хвост из crash-репорта пропадал.
+pub fn log_path() -> PathBuf {
+    std::env::temp_dir().join("laminara-guard.log")
+}
+
+/// Хвост журнала сторожа: самый жирный диагностический лог (все хуки,
+/// локации, недоверенные кадры) раньше никуда не попадал — ни в
+/// crash-репорт, ни в отправку журнала. Читаем с конца (seek), а не файл
+/// целиком: агент аппендится без ограничения роста.
 pub fn log_tail(byte_limit: usize) -> String {
-    let path = std::env::temp_dir().join("laminara-guard.log");
-    let Ok(bytes) = std::fs::read(&path) else {
+    use std::io::{Read, Seek, SeekFrom};
+    let path = log_path();
+    let Ok(mut file) = std::fs::File::open(&path) else {
         return String::new();
     };
-    if bytes.len() <= byte_limit {
-        return String::from_utf8_lossy(&bytes).into_owned();
+    let len = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+    let start = len.saturating_sub(byte_limit as u64);
+    if start > 0 && file.seek(SeekFrom::Start(start)).is_err() {
+        return String::new();
     }
-    let start = bytes.len() - byte_limit;
+    let mut bytes = Vec::new();
+    if file.take(byte_limit as u64).read_to_end(&mut bytes).is_err() {
+        return String::new();
+    }
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    if start == 0 {
+        return text;
+    }
     // срез с середины строки некрасив — начинаем со следующей
-    let text = String::from_utf8_lossy(&bytes[start..]).into_owned();
     match text.find('\n') {
         Some(end) => text[end + 1..].to_string(),
         None => text,
@@ -120,7 +137,7 @@ pub(crate) fn deploy(
     // получает blake3 каждого вложенного jar (посчитан из подписанных
     // модов) и при temp-CodeSource сверяет содержимое файла.
     let nested = manifest
-        .map(|manifest| nested_jars_cached(manifest, profile_dir))
+        .map(|manifest| manifest_nested_jars(manifest, profile_dir))
         .unwrap_or_default();
     // Страховочный эшелон: префиксы имён классов из манифеста
     // (laminara.settings.json → guardTrustedClasses). Только для классов
@@ -146,59 +163,25 @@ pub(crate) fn deploy(
 /// (файлы проверены синком и liveVerify). Дубликат содержимого — одна запись.
 const MAX_NESTED_TOTAL_MB: u64 = 1024;
 
-/// Кэш вложенных jar на диске: сбор читает сотни мегабайт (все jar
-/// манифеста, рекурсивно) на каждом запуске игры — синхронно, до спавна.
-/// Ключ — хеш подписанного манифеста (меняется только при обновлении
-/// сборки), значение — готовый J-список. Файл в .laminara рядом с ledger;
-/// порча кэша безвредна: пересчитается в обычном порядке.
-const NESTED_CACHE_FILE: &str = "nested-cache.json";
-
-fn nested_jars_cached(manifest: &Manifest, profile_dir: &Path) -> Vec<NestedJar> {
-    let state_dir = profile_dir.join(".laminara");
-    let cache_path = state_dir.join(NESTED_CACHE_FILE);
-    let manifest_hash = manifest_cache_key(manifest);
-    if let Ok(text) = std::fs::read_to_string(&cache_path) {
-        if let Ok(entry) = serde_json::from_str::<NestedCache>(&text) {
-            if entry.manifest_hash == manifest_hash
-                && entry.entries.len() == entry.entries_count
-            {
-                return entry.entries;
-            }
-        }
+/// J-список: приоритет — вложенные jar из ПОДПИСАННОГО манифеста (сервер
+/// считает хеши при сборке; клиенту нечего подделывать и нечего сканировать).
+/// Кэш на диске убран: `.laminara/nested-cache.json` был обычным
+/// редактируемым JSON — игрок вписывал туда хеш cheat.jar и получал доверие
+/// к temp-CodeSource. Старый сервер (поле пустое) — пересчёт на клиенте из
+/// подписанных файлов без кэша: долго, но подделать нечего.
+fn manifest_nested_jars(manifest: &Manifest, profile_dir: &Path) -> Vec<NestedJar> {
+    if !manifest.nested_jars.is_empty() {
+        return manifest
+            .nested_jars
+            .iter()
+            .filter(|jar| jar.blake3.len() == 32)
+            .map(|jar| NestedJar {
+                hash_hex: hex::encode(&jar.blake3),
+                size: jar.size,
+            })
+            .collect();
     }
-    let computed = nested_jars(manifest, profile_dir);
-    let entry = NestedCache {
-        manifest_hash,
-        entries_count: computed.len(),
-        entries: computed.clone(),
-    };
-    if let Ok(text) = serde_json::to_string(&entry) {
-        let _ = std::fs::create_dir_all(&state_dir);
-        let _ = std::fs::write(&cache_path, text);
-    }
-    computed
-}
-
-/// Ключ кэша: путь+хеш каждого файла манифеста (то же, что подписывает сервер).
-fn manifest_cache_key(manifest: &Manifest) -> String {
-    let mut hasher = blake3::Hasher::new();
-    for file in &manifest.files {
-        hasher.update(file.path.as_bytes());
-        if let Some(object) = file.object.as_ref() {
-            hasher.update(&object.size.to_le_bytes());
-            if let Some(hash) = object.hash.as_ref() {
-                hasher.update(&hash.value);
-            }
-        }
-    }
-    hasher.finalize().to_hex().to_string()
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-struct NestedCache {
-    manifest_hash: String,
-    entries_count: usize,
-    entries: Vec<NestedJar>,
+    nested_jars(manifest, profile_dir)
 }
 
 fn nested_jars(manifest: &Manifest, profile_dir: &Path) -> Vec<NestedJar> {
@@ -299,7 +282,7 @@ fn collect_nested(
     }
 }
 
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone)]
 struct NestedJar {
     hash_hex: String,
     size: u64,

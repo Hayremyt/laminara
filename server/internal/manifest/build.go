@@ -116,6 +116,7 @@ func (b *Builder) BuildPlatform(ctx context.Context, sources Sources, settingsRo
 		return nil, err
 	}
 	collected := map[string]*corev1.ManifestFile{}
+	jarPath := map[string]string{}
 	var order []string
 	var excluded []string
 	var indexed int
@@ -176,6 +177,9 @@ func (b *Builder) BuildPlatform(ctx context.Context, sources Sources, settingsRo
 				Executable: info.Mode()&0o111 != 0,
 				Policy:     policy,
 			}
+			if strings.HasSuffix(slashPath, ".jar") {
+				jarPath[slashPath] = p
+			}
 			indexed++
 			progress.Report(ctx, progress.Event{
 				Phase:   "Индексация файлов",
@@ -195,11 +199,15 @@ func (b *Builder) BuildPlatform(ctx context.Context, sources Sources, settingsRo
 	}
 
 	files := make([]*corev1.ManifestFile, 0, len(order))
+	jarFiles := make([]string, 0)
 	var total uint64
 	for _, path := range order {
 		file := collected[path]
 		files = append(files, file)
 		total += file.Object.Size
+		if p, ok := jarPath[path]; ok {
+			jarFiles = append(jarFiles, p)
+		}
 	}
 	if err := pathpolicy.ValidatePatterns("verifyExclusion", settings.VerifyExclusion); err != nil {
 		return nil, err
@@ -261,6 +269,7 @@ func (b *Builder) BuildPlatform(ctx context.Context, sources Sources, settingsRo
 		GuardTrustedClasses:  settings.GuardTrustedClasses,
 		Guard:                guardProtoFrom(settings.Guard),
 		WritableFiles:        settings.ReadOnly != nil && !*settings.ReadOnly,
+		NestedJars:           nestedJars(jarFiles),
 		DirectoryHints:       directoryHints,
 		ServerAddress:        settings.ServerAddress,
 		Tagline:              settings.Tagline,
