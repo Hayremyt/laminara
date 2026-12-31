@@ -796,18 +796,20 @@ pub async fn launch(state: &Arc<AppState>, profile: String) -> Result<u64, Failu
 
     // Эталон из подписанного манифеста: сверка ledger с манифестом не даёт
     // подделке журнала скрыть подмену файлов от проверки перед запуском.
-    let broken = match state.core.cached_manifest_public(&profile).await {
-        Some(manifest) => state
-            .core
-            .verify_installed_with_manifest(&profile, &manifest)
-            .await
-            .map_err(|e| player_error(&format!("integrity check failed for {profile}"), e))?,
-        None => state
-            .core
-            .verify_installed(&profile)
-            .await
-            .map_err(|e| player_error(&format!("integrity check failed for {profile}"), e))?,
-    };
+    // Манифест получаем ДО проверки (он всё равно нужен core.launch()):
+    // кеш манифеста сессионный, и на первом запуске после старта лаунчера
+    // его нет — без явной загрузки проверка уходила в ledger-only и не
+    // видела подмены, пока игрок не дёрнет синк.
+    let manifest = state
+        .core
+        .verified_manifest(&profile)
+        .await
+        .map_err(|e| player_error(&format!("integrity check failed for {profile}"), e))?;
+    let broken = state
+        .core
+        .verify_installed_with_manifest(&profile, &manifest)
+        .await
+        .map_err(|e| player_error(&format!("integrity check failed for {profile}"), e))?;
     if !broken.is_empty() {
         tracing::error!(
             "integrity check failed for {profile}: {} file(s), first: {:?}",

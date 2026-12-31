@@ -355,16 +355,6 @@ impl Core {
         Ok(body.to_vec())
     }
 
-    /// Кешированный подписанный манифест, если он уже получен в этой сессии.
-    /// Без сети: офлайн-запуск проверяется по кешу, при его отсутствии —
-    /// по ledger без сверки (поведение прежних версий).
-    pub async fn cached_manifest_public(
-        &self,
-        profile: &str,
-    ) -> Option<Arc<VerifiedManifest>> {
-        self.cached_manifest(profile)
-    }
-
     pub async fn verified_manifest(
         &self,
         profile: &str,
