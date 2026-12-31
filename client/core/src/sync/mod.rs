@@ -1279,13 +1279,11 @@ pub fn verify_contents_with_option(
 }
 
 /// Эталон для сверки ledger: подписанный манифест (owned — уходит в
-/// блокирующую задачу) плюс локальный выбор опционалов. Файлы вшитого
-/// сторожа передаются отдельно — их в манифесте нет, но в ledger они есть.
+/// блокирующую задачу) плюс локальный выбор опционалов.
 #[derive(Clone)]
 pub struct LedgerReference {
     pub manifest: Manifest,
     pub selection: FeatureSelection,
-    pub extra_files: Vec<ManifestFile>,
 }
 
 /// Совпадает ли ledger с эталоном. Сверяются только общие поля — путь,
@@ -1298,9 +1296,9 @@ fn ledger_matches_manifest(ledger: &Ledger, expected: &LedgerReference) -> bool 
     let (_, active_files) =
         features::resolve_active(&expected.manifest.features, &expected.selection);
 
-    // Ожидаемые записи: все включённые файлы манифеста + extra (сторож).
+    // Ожидаемые записи: все включённые файлы подписанного манифеста.
     let mut expected_entries: HashMap<&str, (String, u64, i32)> = HashMap::new();
-    for file in expected.manifest.files.iter().chain(&expected.extra_files) {
+    for file in &expected.manifest.files {
         if optional.contains(&file.path)
             && !active_files.contains(&file.path)
             && !expected_entries.contains_key(file.path.as_str())
@@ -1389,14 +1387,14 @@ fn verify(
     broken
 }
 
-/// Ожидаемые записи эталона: включённые файлы манифеста + extra (сторож),
-/// кроме UserWritable — их содержимое игроку можно менять.
+/// Ожидаемые записи эталона: включённые файлы манифеста, кроме
+/// UserWritable — их содержимое игроку можно менять.
 fn manifest_entries(expected: &LedgerReference) -> HashMap<String, ExpectedEntry> {
     let optional = features::optional_paths(&expected.manifest.features);
     let (_, active_files) =
         features::resolve_active(&expected.manifest.features, &expected.selection);
     let mut entries = HashMap::new();
-    for file in expected.manifest.files.iter().chain(&expected.extra_files) {
+    for file in &expected.manifest.files {
         if optional.contains(&file.path)
             && !active_files.contains(&file.path)
             && !entries.contains_key(&file.path)
@@ -3075,7 +3073,6 @@ mod tests {
                 ..Default::default()
             },
             selection: FeatureSelection::default(),
-            extra_files: Vec::new(),
         }
     }
 

@@ -539,7 +539,6 @@ impl Core {
         let reference = sync::LedgerReference {
             manifest: manifest.manifest.clone(),
             selection,
-            extra_files: Vec::new(),
         };
         offload(move || {
             Ok(sync::verify_installed_with_option(
@@ -596,7 +595,6 @@ impl Core {
             let reference = cached.map(|manifest| sync::LedgerReference {
                 manifest: manifest.manifest,
                 selection,
-                extra_files: Vec::new(),
             });
             let broken = if deep {
                 sync::verify_contents_with_option(
