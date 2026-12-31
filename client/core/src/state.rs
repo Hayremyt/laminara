@@ -934,25 +934,43 @@ where
 
 pub const AUTHLIB_INJECTOR_NAME: &str = "authlib-injector.jar";
 
-/// Флаги локального jvm_tuning, которые загружают код в JVM или открывают
-/// Attach API. Локальный конфиг настраивает игру (память, GC, -D-свойства),
-/// но не выбирает исполняемый код: такой флаг обходит все проверки разом —
-/// и CAS, и проверку файлов, и живой контроль, и сторож. Легальные флаги
-/// всегда приходят с сервера (профиль запуска и манифест подписаны), их
-/// этот фильтр не касается.
+/// Флаги локального jvm_tuning, которые загружают код в JVM, подменяют
+/// загрузчик/classpath или открывают Attach API. Локальный конфиг настраивает
+/// игру (память, GC, -D-свойства), но не выбирает исполняемый код: такой
+/// флаг обходит все проверки разом — и CAS, и проверку файлов, и живой
+/// контроль, и сторож. Легальные флаги всегда приходят с сервера (профиль
+/// запуска и манифест подписаны), их этот фильтр не касается.
 fn carries_untrusted_code(arg: &str) -> bool {
     let lower = arg.to_ascii_lowercase();
+    // @argfile и -XX:VMOptionsFile= подсовывают произвольные опции из файла,
+    // -jar/-m/--module — запускают чужой код: всё, что идёт в argv после
+    // них, становится аргументами программы, а не JVM.
+    if lower.starts_with('@') {
+        return true;
+    }
     for flag in [
         "-javaagent",
         "-agentpath",
         "-agentlib",
         "-xbootclasspath",
-        "-xbootclasspath/a",
-        "-xbootclasspath/p",
+        "-xrun",
+        "-xx:vmoptionsfile",
+        "-xx:onerror",
+        "-xx:onoutofmemoryerror",
+        "-djava.library.path",
+        "-cp",
+        "-classpath",
+        "--module",
+        "--upgrade-module-path",
+        "--patch-module",
     ] {
         if lower.starts_with(flag) {
             return true;
         }
+    }
+    // Точные однословные флаги: -jar <файл>, -m <модуль>, -p <module-path>.
+    if matches!(lower.as_str(), "-jar" | "-m" | "-p") {
+        return true;
     }
     // Дверь Attach закрывать можно, открывать — нет.
     lower == "-xx:-disableattachmechanism"
@@ -1055,6 +1073,21 @@ mod tests {
                 "-Xbootclasspath/a:libs.jar".into(),
                 "-XX:-DisableAttachMechanism".into(),
                 "-Duser.language=ru".into(),
+                "-jar".into(),
+                "-m".into(),
+                "--module".into(),
+                "--module-path".into(),
+                "-p".into(),
+                "--upgrade-module-path".into(),
+                "--patch-module".into(),
+                "-Xrunjdwp:transport=dt_socket".into(),
+                "-XX:VMOptionsFile=C:/opts.txt".into(),
+                "-XX:OnError=C:/run.bat".into(),
+                "-XX:OnOutOfMemoryError=C:/run.bat".into(),
+                "@C:/args.txt".into(),
+                "-Djava.library.path=C:/evil".into(),
+                "-cp".into(),
+                "-classpath".into(),
             ];
             next.save(&core.paths.config_file()).unwrap();
             core.config.store(Arc::new(next));
@@ -1073,8 +1106,22 @@ mod tests {
                 && !a.contains("agentpath")
                 && !a.contains("agentlib")
                 && !a.starts_with("-Xbootclasspath")
+                && !a.starts_with("-Xrun")
+                && !a.to_ascii_lowercase().starts_with("-xx:vmoptionsfile")
+                && !a.to_ascii_lowercase().starts_with("-xx:onerror")
+                && !a.to_ascii_lowercase().starts_with("-xx:onoutofmemoryerror")
+                && !a.starts_with('@')
+                && !a.to_ascii_lowercase().starts_with("-djava.library.path")
+                && !a.starts_with("-cp")
+                && !a.starts_with("-classpath")
+                && !a.starts_with("--module")
+                && !a.starts_with("--upgrade-module-path")
+                && !a.starts_with("--patch-module")
+                && a != "-jar"
+                && a != "-m"
+                && a != "-p"
                 && a != "-XX:-DisableAttachMechanism"),
-            "флаги загрузки кода и открытия attach вырезаны: {jvm:?}"
+            "флаги загрузки кода, classpath, @argfile и запуска из файла вырезаны: {jvm:?}"
         );
         assert!(
             jvm.iter().any(|a| a.starts_with("-Xmx")),
