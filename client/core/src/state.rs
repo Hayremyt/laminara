@@ -35,7 +35,7 @@ pub struct LoginResult {
 
 fn report_context() -> (std::collections::HashMap<String, String>, i64) {
     let mut details = std::collections::HashMap::new();
-    details.insert("launcher".to_string(), env!("LAMINARA_VERSION").to_string());
+    details.insert("launcher".to_string(), crate::launcher_version().to_string());
     details.insert(
         "platform".to_string(),
         crate::platform::current().as_str_name().to_string(),
@@ -143,7 +143,7 @@ impl Core {
                 password.to_string(),
                 two_factor_code.to_string(),
                 facts,
-                env!("LAMINARA_VERSION").to_string(),
+                crate::launcher_version().to_string(),
             )
             .await?;
         let tokens = response.tokens.ok_or_else(|| CoreError::App {
@@ -186,7 +186,7 @@ impl Core {
         };
         let verdict = self
             .pool
-            .report_machine(facts, env!("LAMINARA_VERSION").to_string())
+            .report_machine(facts, crate::launcher_version().to_string())
             .await?;
         self.transport
             .set_machine_ticket(verdict.map(|verdict| verdict.machine_ticket));
@@ -796,48 +796,6 @@ impl Core {
         self.config.load().endpoints.clone()
     }
 
-    pub fn stale_update(&self) -> Option<String> {
-        self.config.load().stale_update.clone()
-    }
-
-    pub fn remember_stale_update(&self, version: &str) -> Result<(), CoreError> {
-        let mut next = ClientConfig::clone(&self.config.load());
-        next.stale_update = Some(version.to_string());
-        next.save(&self.paths.config_file())?;
-        self.config.store(Arc::new(next));
-        Ok(())
-    }
-
-    /// Номер последнего успешно установленного релиза лаунчера. Обновление
-    /// предлагается только если серверный номер не равен ему: вшитая версия
-    /// шаблона не меняется при перепубликации релиза под тем же номером.
-    pub fn installed_release(&self) -> Option<String> {
-        self.config.load().installed_release.clone()
-    }
-
-    pub fn remember_installed_release(&self, version: &str) -> Result<(), CoreError> {
-        let mut next = ClientConfig::clone(&self.config.load());
-        next.installed_release = Some(version.to_string());
-        next.save(&self.paths.config_file())?;
-        self.config.store(Arc::new(next));
-        Ok(())
-    }
-
-    /// Снимает блокировку версии: после рестарта помеченная «не предлагать»
-    /// версия обязана получить второй шанс — иначе одна осечка helper'а
-    /// (антивирус держал exe дольше окна ретраев) навсегда оставляет
-    /// игрока на старой версии, и фиксы к нему не доезжают.
-    pub fn forget_stale_update(&self, version: &str) {
-        let mut next = ClientConfig::clone(&self.config.load());
-        if next.stale_update.as_deref() != Some(version) {
-            return;
-        }
-        next.stale_update = None;
-        if next.save(&self.paths.config_file()).is_ok() {
-            self.config.store(Arc::new(next));
-        }
-    }
-
     pub fn build_settings(&self, profile: &str) -> crate::config::BuildSettings {
         self.config
             .load()
@@ -1176,8 +1134,6 @@ mod tests {
                 jvm_tuning: Vec::new(),
                 default_memory_mb: 4096,
                 build_settings: std::collections::HashMap::new(),
-                stale_update: None,
-                installed_release: None,
                 game_console: false,
                 guard: crate::config::GuardSettings::default(),
             },

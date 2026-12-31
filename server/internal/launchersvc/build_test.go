@@ -144,6 +144,9 @@ func TestBuildBakesTheConfigAndPublishes(t *testing.T) {
 		if !bytes.Contains(carried, []byte("https://play.example")) {
 			t.Fatalf("%s carries the wrong config: %s", name, carried)
 		}
+		if !bytes.Contains(carried, []byte(`"version": "1.2.3"`)) {
+			t.Fatalf("%s carries no baked release version: %s", name, carried)
+		}
 	}
 
 	release, _, err := NewReleases(dir).Current()

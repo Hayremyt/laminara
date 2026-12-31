@@ -43,7 +43,7 @@ pub fn run() {
     let log_dir = data_dir.map(|dir| logging::log_dir(&dir));
     let _log_guard = log_dir.as_ref().and_then(|dir| logging::init(dir));
     tracing::info!(
-        version = env!("LAMINARA_VERSION"),
+        version = setup::version(),
         "Laminara launcher starting"
     );
 

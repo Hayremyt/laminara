@@ -37,6 +37,9 @@ pub const UNSAFE_ENVIRONMENT: &[&str] = &[
     "_JAVA_OPTIONS",
     "LD_PRELOAD",
     "DYLD_INSERT_LIBRARIES",
+    "LD_LIBRARY_PATH",
+    "DYLD_LIBRARY_PATH",
+    "DYLD_FRAMEWORK_PATH",
 ];
 
 /// Снять опасные переменные окружения с команды игры.

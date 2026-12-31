@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -25,6 +26,7 @@ import (
 	"github.com/laminara/laminara/server/internal/ratelimit"
 	"github.com/laminara/laminara/server/internal/roles"
 	"github.com/laminara/laminara/server/internal/storage"
+	"github.com/laminara/laminara/server/internal/version"
 )
 
 type Service struct {
@@ -96,6 +98,44 @@ func (s *Service) CheckUpdate(_ context.Context, _ *connect.Request[apiv1.CheckU
 	return connect.NewResponse(&apiv1.CheckUpdateResponse{Release: canonical, Signature: signature}), nil
 }
 
+const launcherVersionHeader = "X-Laminara-Version"
+
+// minimumLauncherVersion — минимальная версия лаунчера из текущего
+// подписанного релиза (оператор задаёт launcher.minimumVersion при
+// публикации). Пусто — проверка выключена.
+func (s *Service) minimumLauncherVersion() string {
+	if s.releases == nil {
+		return ""
+	}
+	canonical, _, err := s.releases.Current()
+	if err != nil || len(canonical) == 0 {
+		return ""
+	}
+	release, err := launchersvc.Decode(canonical)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(release.MinimumVersion)
+}
+
+// rejectOutdated — отказ клиенту ниже минимальной версии. Единственная
+// точка, которую нельзя обойти правкой config.json у игрока: версия
+// (из запечённого при launcher build конфига) приходит заголовком
+// X-Laminara-Version, а старые сборки его не шлют и тоже отсекаются.
+// CheckUpdate не гейтится — именно он отдаёт старому клиенту релиз для
+// обновления.
+func (s *Service) rejectOutdated(header http.Header) error {
+	minimum := s.minimumLauncherVersion()
+	if minimum == "" {
+		return nil
+	}
+	client := strings.TrimPrefix(strings.TrimSpace(header.Get(launcherVersionHeader)), "v")
+	if client != "" && !version.IsNewer(minimum, client) {
+		return nil
+	}
+	return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("лаунчер устарел: требуется версия %s или новее — перезапустите лаунчер, он обновится сам", minimum))
+}
+
 const maxRequestBytes = 1 << 20
 
 func Handler(service *Service, backend storage.Backend, xAccel bool) http.Handler {
@@ -123,6 +163,9 @@ func brokenPart(err error) string {
 func (s *Service) Login(ctx context.Context, req *connect.Request[apiv1.LoginRequest]) (*connect.Response[apiv1.LoginResponse], error) {
 	if s.auth == nil {
 		return nil, connect.NewError(connect.CodeUnimplemented, errors.New("вход не настроен на сервере"))
+	}
+	if err := s.rejectOutdated(req.Header()); err != nil {
+		return nil, err
 	}
 	address := s.proxies.Of(req.Header(), req.Peer().Addr)
 	if !s.limits.SignInAllowed(ctx, address, req.Msg.Username) {
@@ -172,6 +215,9 @@ func (s *Service) Refresh(ctx context.Context, req *connect.Request[apiv1.Refres
 }
 
 func (s *Service) ListProfiles(ctx context.Context, req *connect.Request[apiv1.ListProfilesRequest]) (*connect.Response[apiv1.ListProfilesResponse], error) {
+	if err := s.rejectOutdated(req.Header()); err != nil {
+		return nil, err
+	}
 	summaries, err := s.catalog.Summaries(req.Msg.Platform)
 	if err != nil {
 		return nil, err
@@ -219,6 +265,9 @@ func (s *Service) ListProfiles(ctx context.Context, req *connect.Request[apiv1.L
 }
 
 func (s *Service) GetManifest(ctx context.Context, req *connect.Request[apiv1.GetManifestRequest]) (*connect.Response[apiv1.GetManifestResponse], error) {
+	if err := s.rejectOutdated(req.Header()); err != nil {
+		return nil, err
+	}
 	subject, state := s.subjectOf(ctx, req.Header())
 	if state == tokenUnknown {
 		return nil, connect.NewError(connect.CodeUnavailable, errSignInUnavailable)

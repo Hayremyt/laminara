@@ -831,7 +831,7 @@ pub async fn launch(state: &Arc<AppState>, profile: String) -> Result<u64, Failu
 
     let child = state
         .core
-        .launch(&profile, &game, &authlib, env!("LAMINARA_VERSION"))
+        .launch(&profile, &game, &authlib, &crate::setup::version())
         .await
         .map_err(|e| player_error(&format!("launch failed for {profile}"), e))?;
 
@@ -1123,27 +1123,14 @@ pub struct UpdateDto {
     pub blocked_reason: Option<String>,
 }
 
-const UPDATED_TO: &str = "LAMINARA_UPDATED_TO";
-
 pub async fn check_update(state: &AppState) -> Result<Option<UpdateDto>, String> {
-    // Окно обновления зависит ТОЛЬКО от факта «сервер отдал номер релиза,
-    // который клиент ещё не ставил». Осечка замены (антивирус держал файл)
-    // не глушит предложение навсегда — при следующем старте пробуем снова.
-    //
-    // Вшитая версия шаблона для сравнения не годится: сервер публикует
-    // релизы одним номером (launcher build 2.6.13), а VERSION-файл исходников
-    // может не двигаться — вшитая остаётся «2.6.5» при любом числе публикаций.
-    // Сравнение с вшитой давало бесконечный цикл: клиент вечно «обновлялся»
-    // на один и тот же артефакт. Поэтому храним installed_release — номер
-    // последнего успешно поставленного релиза — и предлагаем обновление
-    // только если серверный номер не равен ему.
-    if let Some(stale) = state.core.stale_update() {
-        state.core.forget_stale_update(&stale);
-        tracing::info!("блокировка версии {} снята — пробую обновить снова", stale);
-    }
-    let installed = state.core.installed_release();
-    match state.core.check_update(env!("LAMINARA_VERSION")).await {
-        Ok(Some(update)) if Some(update.version.as_str()) != installed.as_deref() => {
+    // Сравнивается номер релиза с сервера с версией, запечённой при
+    // launcher build (номер релиза в конфиге, а не VERSION шаблона):
+    // после установки релиза N новый бинарь несёт N, и предложение
+    // не повторяется. Ничего из config.json в сравнении не участвует.
+    let current = crate::setup::version();
+    match state.core.check_update(&current).await {
+        Ok(Some(update)) => {
             tracing::info!("launcher update available: {}", update.version);
             Ok(Some(UpdateDto {
                 version: update.version,
@@ -1152,10 +1139,6 @@ pub async fn check_update(state: &AppState) -> Result<Option<UpdateDto>, String>
                 can_install: update.can_install,
                 blocked_reason: update.blocked_reason,
             }))
-        }
-        Ok(Some(update)) => {
-            tracing::info!("release {} already installed", update.version);
-            Ok(None)
         }
         Ok(None) => Ok(None),
         Err(e) => {
@@ -1167,26 +1150,20 @@ pub async fn check_update(state: &AppState) -> Result<Option<UpdateDto>, String>
 
 pub async fn apply_update(
     state: &AppState,
-    version: String,
     on_progress: impl Fn(u64, u64) + Send + Sync + 'static,
 ) -> Result<(), String> {
     refuse_while_playing(state).await?;
+    let current = crate::setup::version();
     let target = state
         .core
-        .apply_update(
-            env!("LAMINARA_VERSION"),
-            &[(UPDATED_TO, version.as_str())],
-            on_progress,
-        )
+        .apply_update(&current, &[], on_progress)
         .await
         .map_err(|e| player_error("update failed", e))?;
     match target {
         Some(path) => {
             // Файл уже заменён — запускаем новый бинарь сами.
             tracing::info!("launcher updated, relaunching {}", path.display());
-            let _ = laminara_core::process::command(&path)
-                .env(UPDATED_TO, &version)
-                .spawn();
+            let _ = laminara_core::process::command(&path).spawn();
         }
         None => {
             // Помощник дождётся нашего выхода, подменит файл и запустит
@@ -1194,10 +1171,6 @@ pub async fn apply_update(
             tracing::info!("launcher updated, the helper will relaunch it");
         }
     }
-    // Релиз принят к установке: запоминаем номер. Сравнение при следующем
-    // check_update идёт с ним, а не с вшитой версией шаблона — иначе
-    // перепубликация релиза под тем же номером давала бесконечный цикл.
-    let _ = state.core.remember_installed_release(&version);
     crate::ui::quit();
     Ok(())
 }

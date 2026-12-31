@@ -43,6 +43,11 @@ type Document struct {
 	HWIDSaltHex          string     `json:"hwidSaltHex,omitempty"`
 	StorageName          string     `json:"storageName,omitempty"`
 	Branding             *Branding  `json:"branding,omitempty"`
+	// Version — версия релиза, которую запекает launcher build. Клиент
+	// читает её из запечённого конфига и сравнивает с ней номер релиза
+	// с сервера (а не вшитую в шаблон VERSION): перепечка под новым
+	// номером без пересборки шаблона больше не крутит обновление вечно.
+	Version string `json:"version,omitempty"`
 }
 
 func Build(cfg *config.Config, endpoints []string) (Document, error) {

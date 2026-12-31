@@ -85,13 +85,6 @@ pub struct ClientConfig {
     #[serde(default)]
     pub build_settings: std::collections::HashMap<String, BuildSettings>,
     #[serde(default)]
-    pub stale_update: Option<String>,
-    /// Номер последнего успешно установленного релиза лаунчера. Обновление
-    /// предлагается только если серверный номер не равен ему: вшитая версия
-    /// шаблона не меняется при перепубликации релиза под тем же номером.
-    #[serde(default)]
-    pub installed_release: Option<String>,
-    #[serde(default)]
     pub game_console: bool,
     #[serde(default)]
     pub guard: GuardSettings,

@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/laminara/laminara/server/internal/access"
+	"github.com/laminara/laminara/server/internal/version"
 )
 
 const ExitBadConfig = 78
@@ -49,6 +50,9 @@ func Validate(cfg *Config) error {
 	}
 	if cfg.Launcher != nil && (cfg.Launcher.MaxAccounts < 0 || cfg.Launcher.MaxAccounts > 20) {
 		return badConfig("launcher.maxAccounts", "допустимо от 1 до 20; 0 использует значение по умолчанию 5")
+	}
+	if cfg.Launcher != nil && cfg.Launcher.MinVersion() != "" && !version.IsValid(cfg.Launcher.MinVersion()) {
+		return badConfig("launcher.minimumVersion", "%q не похожа на номер версии, например 1.2.3", cfg.Launcher.MinVersion())
 	}
 	if err := access.ValidateRules(cfg.Access); err != nil {
 		return badConfig("access.rules", "%s", err)

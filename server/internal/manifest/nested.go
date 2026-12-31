@@ -24,6 +24,10 @@ const maxNestedTotalBytes int64 = 1024 * 1024 * 1024
 // повторяются; цикл невозможен (дедуп + бюджет). Список кладётся в
 // подписанный манифест, поэтому подделать J-список на клиенте нельзя.
 func nestedJars(jarPaths []string) []*corev1.NestedJar {
+	return nestedJarsBudget(jarPaths, maxNestedTotalBytes)
+}
+
+func nestedJarsBudget(jarPaths []string, budget int64) []*corev1.NestedJar {
 	out := make([]*corev1.NestedJar, 0)
 	seen := make(map[[32]byte]struct{})
 	var total int64
@@ -34,21 +38,21 @@ func nestedJars(jarPaths []string) []*corev1.NestedJar {
 		}
 		info, err := f.Stat()
 		if err == nil && info.Size() > 0 {
-			collectNested(f, info.Size(), &out, seen, &total)
+			collectNested(f, info.Size(), budget, &out, seen, &total)
 		}
 		_ = f.Close()
 	}
 	return out
 }
 
-func collectNested(r io.ReaderAt, size int64, out *[]*corev1.NestedJar,
+func collectNested(r io.ReaderAt, size, budget int64, out *[]*corev1.NestedJar,
 	seen map[[32]byte]struct{}, total *int64) {
 	archive, err := zip.NewReader(r, size)
 	if err != nil {
 		return
 	}
 	for _, entry := range archive.File {
-		if *total >= maxNestedTotalBytes {
+		if *total >= budget {
 			return
 		}
 		base := entry.Name
@@ -58,7 +62,7 @@ func collectNested(r io.ReaderAt, size int64, out *[]*corev1.NestedJar,
 		if !strings.HasSuffix(base, ".jar") {
 			continue
 		}
-		budgetLeft := maxNestedTotalBytes - *total
+		budgetLeft := budget - *total
 		if budgetLeft <= 0 {
 			return
 		}
@@ -85,6 +89,6 @@ func collectNested(r io.ReaderAt, size int64, out *[]*corev1.NestedJar,
 			Blake3: hash,
 			Size:   uint64(len(data)),
 		})
-		collectNested(bytes.NewReader(data), int64(len(data)), out, seen, total)
+		collectNested(bytes.NewReader(data), int64(len(data)), budget, out, seen, total)
 	}
 }

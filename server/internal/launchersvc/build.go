@@ -33,6 +33,10 @@ type Bakery struct {
 	Document func() (clientconfig.Document, error)
 	API      string
 	HTTP     *http.Client
+	// MinimumVersion — минимальная версия лаунчера: при публикации
+	// запекается в подписанный релиз (mandatory для клиентов ниже неё) и
+	// проверяется API.
+	MinimumVersion string
 }
 
 func (s *Service) SetBakery(b *Bakery) {
@@ -62,6 +66,9 @@ func (s *Service) build(ctx context.Context, args []string, out io.Writer) error
 	if len(document.Endpoints) == 0 {
 		return fmt.Errorf("не задан адрес для игроков: впишите launcher.endpoints в конфиг — этот адрес запекается в лаунчер")
 	}
+	// Версия релиза запекается в конфиг: клиент сравнивает с ней номер
+	// релиза с сервера, а не VERSION из шаблона.
+	document.Version = target
 	payload, err := document.JSON()
 	if err != nil {
 		return err

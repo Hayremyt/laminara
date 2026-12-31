@@ -108,6 +108,18 @@ type LauncherConfig struct {
 	Endpoints    []string                `json:"endpoints"`
 	AutoBake     *bool                   `json:"autoBake"`
 	Templates    *LauncherTemplateSource `json:"templates"`
+	// MinimumVersion — минимальная версия лаунчера, которую сервер пускает
+	// (пишется в подписанный релиз при публикации и проверяется API).
+	// Пусто — проверка выключена.
+	MinimumVersion string `json:"minimumVersion"`
+}
+
+// MinVersion — нормализованная минимальная версия лаунчера (без «v»).
+func (l *LauncherConfig) MinVersion() string {
+	if l == nil {
+		return ""
+	}
+	return strings.TrimPrefix(strings.TrimSpace(l.MinimumVersion), "v")
 }
 
 type LauncherTemplateSource struct {

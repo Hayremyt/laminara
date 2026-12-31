@@ -557,7 +557,7 @@ impl App {
         store.set_feature_rows(ModelRc::from(self.lists.feature_rows.clone()));
         store.set_library(ModelRc::from(self.lists.library.clone()));
         store.set_crash_log(ModelRc::from(self.lists.crash_log.clone()));
-        store.set_version(env!("LAMINARA_VERSION").into());
+        store.set_version(crate::setup::version().into());
     }
 
     fn settle_window(&self) -> bool {
@@ -811,15 +811,9 @@ impl App {
     }
 
     async fn install_update(self: &Rc<Self>) {
-        let Some(version) = self
-            .model
-            .borrow()
-            .update
-            .as_ref()
-            .map(|update| update.version.clone())
-        else {
+        if self.model.borrow().update.is_none() {
             return;
-        };
+        }
         self.model.borrow_mut().update_progress = Some((0, 0));
         self.render();
         let state = self.state.clone();
@@ -828,10 +822,7 @@ impl App {
                 app.model.borrow_mut().update_progress = Some(progress);
                 app.render();
             });
-            commands::apply_update(&state, version, move |done, total| {
-                on_progress((done, total))
-            })
-            .await
+            commands::apply_update(&state, move |done, total| on_progress((done, total))).await
         })
         .await;
         if let Err(message) = result {
@@ -1518,6 +1509,17 @@ impl App {
         let run = {
             let mut model = self.model.borrow_mut();
             if model.phase != Phase::Home || model.busy {
+                return;
+            }
+            if let Some(update) = model.update.as_ref()
+                && update.mandatory
+            {
+                model.error = Some(Problem::plain(format!(
+                    "Лаунчер устарел: требуется версия {} или новее — установите обновление",
+                    update.version
+                )));
+                drop(model);
+                self.render();
                 return;
             }
             if let Some(block) = model

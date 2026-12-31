@@ -101,6 +101,53 @@ func TestPublishOrdersVersionsIncludingPrereleases(t *testing.T) {
 	}
 }
 
+func TestPublishBakesTheMinimumLauncherVersion(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	config, _ := json.Marshal(map[string]string{"root": t.TempDir()})
+	backend, err := storage.BuildBackend("fs", config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	service := NewService(storage.NewCAS(backend, corev1.HashAlgo_HASH_ALGO_BLAKE3), manifest.NewSigner(priv), dir)
+	service.SetBakery(&Bakery{MinimumVersion: "1.2.0"})
+
+	put := func(number string) {
+		if err := os.MkdirAll(filepath.Join(dir, number), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, number, "Laminara"), []byte("launcher"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put("1.2.3")
+	if err := service.publish(ctx, "1.2.3", &bytes.Buffer{}); err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+	canonical, _, err := NewReleases(dir).Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := Decode(canonical)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decoded.MinimumVersion != "1.2.0" {
+		t.Fatalf("minimum_version = %q, want 1.2.0", decoded.MinimumVersion)
+	}
+
+	// Минимальная версия не может быть новее публикуемой.
+	service.SetBakery(&Bakery{MinimumVersion: "9.0.0"})
+	put("1.2.4")
+	if err := service.publish(ctx, "1.2.4", &bytes.Buffer{}); err == nil {
+		t.Fatal("minimum version newer than the published release must be refused")
+	}
+}
+
 func TestPublishRefusesWhatIsNotANumber(t *testing.T) {
 	for _, number := range []string{"latest", "1.2.x", "", "первая", "1.2", "1", "1.2.3-"} {
 		service := NewService(nil, nil, t.TempDir())

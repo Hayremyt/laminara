@@ -15,9 +15,12 @@ import (
 
 	apiv1 "github.com/laminara/laminara/gen/go/laminara/api/v1"
 	corev1 "github.com/laminara/laminara/gen/go/laminara/core/v1"
+	"google.golang.org/protobuf/proto"
+
 	"github.com/laminara/laminara/server/internal/api"
 	"github.com/laminara/laminara/server/internal/auth"
 	"github.com/laminara/laminara/server/internal/catalog"
+	"github.com/laminara/laminara/server/internal/launchersvc"
 	"github.com/laminara/laminara/server/internal/manifest"
 	"github.com/laminara/laminara/server/internal/ratelimit"
 	"github.com/laminara/laminara/server/internal/roles"
@@ -134,6 +137,45 @@ func TestListAndGetManifest(t *testing.T) {
 			t.Fatalf("сборки гостя: %v", guest.Msg.Profiles)
 		}
 	})
+}
+
+func TestOutdatedLauncherIsRejected(t *testing.T) {
+	releasesDir := t.TempDir()
+	canonical, err := proto.Marshal(&corev1.LauncherRelease{
+		SchemaVersion:  1,
+		Version:        "1.3.0",
+		MinimumVersion: "1.2.0",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(releasesDir, "current.release"), canonical, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(releasesDir, "current.release.sig"), []byte{1}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := api.NewService(api.Options{
+		Catalog:  catalog.New(t.TempDir()),
+		Releases: launchersvc.NewReleases(releasesDir),
+	})
+	ctx := context.Background()
+
+	old := connect.NewRequest(&apiv1.ListProfilesRequest{})
+	old.Header().Set("X-Laminara-Version", "1.1.0")
+	if _, err := svc.ListProfiles(ctx, old); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("old launcher must be rejected: %v", err)
+	}
+	missing := connect.NewRequest(&apiv1.ListProfilesRequest{})
+	if _, err := svc.ListProfiles(ctx, missing); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("launcher without version header must be rejected: %v", err)
+	}
+	current := connect.NewRequest(&apiv1.ListProfilesRequest{})
+	current.Header().Set("X-Laminara-Version", "1.2.0")
+	if _, err := svc.ListProfiles(ctx, current); err != nil {
+		t.Fatalf("current launcher must pass: %v", err)
+	}
 }
 
 func TestObjectHandler(t *testing.T) {

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"sort"
 	"testing"
 )
 
@@ -12,7 +13,13 @@ func zipBytes(t *testing.T, entries map[string][]byte) []byte {
 	t.Helper()
 	var buf bytes.Buffer
 	zw := zip.NewWriter(&buf)
-	for name, body := range entries {
+	names := make([]string, 0, len(entries))
+	for name := range entries {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		body := entries[name]
 		w, err := zw.Create(name)
 		if err != nil {
 			t.Fatalf("create %s: %v", name, err)
@@ -60,6 +67,37 @@ func TestNestedJarsCollectsRecursivelyAndDedupes(t *testing.T) {
 	}
 	if !sizes[uint64(len(innermost))] {
 		t.Fatalf("нет уровня 2 (size=%d)", len(innermost))
+	}
+}
+
+func TestNestedJarsStopsAtBudget(t *testing.T) {
+	first := zipBytes(t, map[string][]byte{"a/A.class": []byte("first nested jar")})
+	second := zipBytes(t, map[string][]byte{"b/B.class": []byte("second nested jar")})
+	outer := zipBytes(t, map[string][]byte{
+		"META-INF/a.jar": first,
+		"META-INF/b.jar": second,
+	})
+	dir := t.TempDir()
+	path := filepath.Join(dir, "outer.jar")
+	if err := os.WriteFile(path, outer, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Бюджета хватает ровно на первый вложенный jar.
+	budget := int64(len(first))
+	jars := nestedJarsBudget([]string{path}, budget)
+	if len(jars) != 1 {
+		t.Fatalf("при бюджете %d ожидали 1 jar, получили %d", budget, len(jars))
+	}
+	if jars[0].Size != uint64(len(first)) {
+		t.Fatalf("собран не первый вложенный jar: size=%d, want=%d", jars[0].Size, len(first))
+	}
+
+	// Второй jar больше остатка бюджета — пропущен целиком, не обрезан.
+	partial := int64(len(first)) + int64(len(second)) - 1
+	jars = nestedJarsBudget([]string{path}, partial)
+	if len(jars) != 1 {
+		t.Fatalf("обрезанный по бюджету jar попал в список: %d записей", len(jars))
 	}
 }
 

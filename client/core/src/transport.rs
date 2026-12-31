@@ -104,6 +104,7 @@ impl Transport {
             .authorize(self.http.post(&url))
             .header("Content-Type", "application/proto")
             .header("Connect-Protocol-Version", "1")
+            .header("X-Laminara-Version", crate::launcher_version())
             .body(body)
             .send()
             .await

@@ -142,10 +142,23 @@ func (s *Service) publish(ctx context.Context, candidate string, out io.Writer) 
 		return fmt.Errorf("не читается папка %s: %w", dir, err)
 	}
 
+	minimum := ""
+	if s.bakery != nil {
+		minimum = strings.TrimPrefix(strings.TrimSpace(s.bakery.MinimumVersion), "v")
+	}
+	if minimum != "" {
+		if !version.IsValid(minimum) {
+			return fmt.Errorf("минимальная версия лаунчера %q не похожа на номер версии", minimum)
+		}
+		if version.IsNewer(minimum, candidate) {
+			return fmt.Errorf("минимальная версия лаунчера %s не может быть новее публикуемой %s", minimum, candidate)
+		}
+	}
 	release := &corev1.LauncherRelease{
 		SchemaVersion:       schemaVersion,
 		Version:             candidate,
 		ReleasedAtUnixNanos: time.Now().UnixNano(),
+		MinimumVersion:      minimum,
 	}
 	seen := make(map[string]bool)
 	cas := s.cas.PublishBatch()

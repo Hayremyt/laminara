@@ -1065,6 +1065,19 @@ jint laminara_agent_onload(JavaVM *vm, char *options) {
         /* Разбираем копию: strtok портит строку, а её ещё печатаем в лог. */
         char opts[2048];
         snprintf(opts, sizeof(opts), "%s", options);
+        /* log= идёт последней опцией и забирает остаток строки целиком:
+         * путь может содержать запятую (имя пользователя Windows), а
+         * strtok режет по запятым. Лаунчер всегда ставит log= в конец. */
+        char *log_at = strstr(opts, ",log=");
+        if (log_at != NULL) {
+            *log_at = '\0';
+            strncpy(GUARD_LOG_PATH, log_at + 5, sizeof(GUARD_LOG_PATH) - 1);
+            GUARD_LOG_PATH[sizeof(GUARD_LOG_PATH) - 1] = '\0';
+        } else if (strncmp(opts, "log=", 4) == 0) {
+            strncpy(GUARD_LOG_PATH, opts + 4, sizeof(GUARD_LOG_PATH) - 1);
+            GUARD_LOG_PATH[sizeof(GUARD_LOG_PATH) - 1] = '\0';
+            opts[0] = '\0';
+        }
         char *ctx = NULL;
 #ifdef _WIN32
         char *tok = strtok_s(opts, ",", &ctx);
@@ -1077,9 +1090,6 @@ jint laminara_agent_onload(JavaVM *vm, char *options) {
             } else if (strncmp(tok, "mode=", 5) == 0) {
                 strncpy(GUARD_MODE, tok + 5, sizeof(GUARD_MODE) - 1);
                 GUARD_MODE[sizeof(GUARD_MODE) - 1] = '\0';
-            } else if (strncmp(tok, "log=", 4) == 0) {
-                strncpy(GUARD_LOG_PATH, tok + 4, sizeof(GUARD_LOG_PATH) - 1);
-                GUARD_LOG_PATH[sizeof(GUARD_LOG_PATH) - 1] = '\0';
             }
 #ifdef _WIN32
             tok = strtok_s(NULL, ",", &ctx);

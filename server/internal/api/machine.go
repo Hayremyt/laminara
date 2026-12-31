@@ -30,6 +30,9 @@ func (s *Service) GetChallenge(ctx context.Context, req *connect.Request[apiv1.G
 }
 
 func (s *Service) ReportMachine(ctx context.Context, req *connect.Request[apiv1.ReportMachineRequest]) (*connect.Response[apiv1.ReportMachineResponse], error) {
+	if err := s.rejectOutdated(req.Header()); err != nil {
+		return nil, err
+	}
 	subject, state := s.subjectOf(ctx, req.Header())
 	if state != tokenValid {
 		return nil, connect.NewError(connect.CodeUnauthenticated, errStaleSession)

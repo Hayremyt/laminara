@@ -67,6 +67,20 @@ struct EmbeddedConfig {
     storage_name: String,
     #[serde(default)]
     branding: Branding,
+    /// Номер релиза, запечённый launcher build. Пусто у заготовок и
+    /// старых сборок — тогда берётся вшитая в шаблон VERSION.
+    #[serde(default)]
+    version: String,
+}
+
+/// Версия установленного лаунчера: номер релиза из запечённого конфига
+/// (его пишет launcher build), иначе вшитая в шаблон.
+pub fn version() -> String {
+    client_config()
+        .map(|config| config.version.trim().to_string())
+        .ok()
+        .filter(|version| !version.is_empty())
+        .unwrap_or_else(|| env!("LAMINARA_VERSION").to_string())
 }
 
 #[derive(serde::Deserialize, Default)]
@@ -218,8 +232,6 @@ fn load_or_bootstrap(paths: &LaminaraPaths, data_dir: &Path) -> Result<ClientCon
         jvm_tuning: vec![],
         default_memory_mb: 4096,
         build_settings: std::collections::HashMap::new(),
-        stale_update: None,
-        installed_release: None,
         game_console: false,
         guard: Default::default(),
     };
@@ -228,6 +240,10 @@ fn load_or_bootstrap(paths: &LaminaraPaths, data_dir: &Path) -> Result<ClientCon
 }
 
 pub fn init_state() -> Result<AppState, String> {
+    // Версия установленного релиза (запекается launcher build) — до первого
+    // обращения к API: сервер по заголовку X-Laminara-Version отсекает
+    // клиентов ниже своей минимальной версии.
+    laminara_core::set_launcher_version(&version());
     let name = storage_name();
     let config_dir = adopt_legacy(dirs::config_dir(), &name).ok_or("no config dir")?;
     let data_dir = adopt_legacy(dirs::data_dir(), &name).ok_or("no data dir")?;
