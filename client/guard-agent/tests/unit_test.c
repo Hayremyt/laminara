@@ -53,7 +53,7 @@ int main(void) {
 #ifdef _WIN32
         getenv("TEMP") != NULL ? getenv("TEMP") : ".";
 #else
-        "/tmp";
+        "/tmp/";
 #endif
     char tpath[512];
     FILE *f = NULL;
@@ -90,6 +90,10 @@ int main(void) {
         check("W1 drop leading slash", strcmp(abspath, "C:/Users/x/Temp/g.jar") == 0, 1);
         location_to_abspath("//C:/Users/x/Temp/g.jar", abspath, sizeof(abspath));
         check("W2 file:/// form", strcmp(abspath, "C:/Users/x/Temp/g.jar") == 0, 1);
+        location_to_abspath("///C:/Users/x/Temp/g.jar", abspath, sizeof(abspath));
+        check("W2b file:/// triple slash", strcmp(abspath, "C:/Users/x/Temp/g.jar") == 0, 1);
+        location_to_abspath("/////C:/Users/x/Temp/g.jar", abspath, sizeof(abspath));
+        check("W2c many leading slashes", strcmp(abspath, "C:/Users/x/Temp/g.jar") == 0, 1);
         location_to_abspath("C:/Users/x/Temp/g.jar", abspath, sizeof(abspath));
         check("W3 no-slash form", strcmp(abspath, "C:/Users/x/Temp/g.jar") == 0, 1);
 

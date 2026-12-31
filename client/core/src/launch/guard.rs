@@ -37,6 +37,27 @@ const GUARD_NAME: &str = if cfg!(windows) {
 /// Путь агента внутри профиля — в структуре библиотек, рядом с jar'ами.
 const GUARD_DIR: &str = "libraries/laminara/guard";
 
+/// Хвост журнала сторожа (%TEMP%/laminara-guard.log, на Unix — /tmp):
+/// самый жирный диагностический лог (все хуки, локации, недоверенные
+/// кадры) раньше никуда не попадал — ни в crash-репорт, ни в кнопку
+/// журналов. Читаем последние N байт, если файл есть.
+pub fn log_tail(byte_limit: usize) -> String {
+    let path = std::env::temp_dir().join("laminara-guard.log");
+    let Ok(bytes) = std::fs::read(&path) else {
+        return String::new();
+    };
+    if bytes.len() <= byte_limit {
+        return String::from_utf8_lossy(&bytes).into_owned();
+    }
+    let start = bytes.len() - byte_limit;
+    // срез с середины строки некрасив — начинаем со следующей
+    let text = String::from_utf8_lossy(&bytes[start..]).into_owned();
+    match text.find('\n') {
+        Some(end) => text[end + 1..].to_string(),
+        None => text,
+    }
+}
+
 /// Разложенный сторож: путь для `-agentpath` и порт слушателя репортов.
 pub(crate) struct GuardAgent {
     pub path: PathBuf,
@@ -99,7 +120,7 @@ pub(crate) fn deploy(
     // получает blake3 каждого вложенного jar (посчитан из подписанных
     // модов) и при temp-CodeSource сверяет содержимое файла.
     let nested = manifest
-        .map(|manifest| nested_jars(manifest, profile_dir))
+        .map(|manifest| nested_jars_cached(manifest, profile_dir))
         .unwrap_or_default();
     // Страховочный эшелон: префиксы имён классов из манифеста
     // (laminara.settings.json → guardTrustedClasses). Только для классов
@@ -124,6 +145,61 @@ pub(crate) fn deploy(
 /// Содержимое вложенных jar гарантированно совпадает с подписанным модом
 /// (файлы проверены синком и liveVerify). Дубликат содержимого — одна запись.
 const MAX_NESTED_TOTAL_MB: u64 = 1024;
+
+/// Кэш вложенных jar на диске: сбор читает сотни мегабайт (все jar
+/// манифеста, рекурсивно) на каждом запуске игры — синхронно, до спавна.
+/// Ключ — хеш подписанного манифеста (меняется только при обновлении
+/// сборки), значение — готовый J-список. Файл в .laminara рядом с ledger;
+/// порча кэша безвредна: пересчитается в обычном порядке.
+const NESTED_CACHE_FILE: &str = "nested-cache.json";
+
+fn nested_jars_cached(manifest: &Manifest, profile_dir: &Path) -> Vec<NestedJar> {
+    let state_dir = profile_dir.join(".laminara");
+    let cache_path = state_dir.join(NESTED_CACHE_FILE);
+    let manifest_hash = manifest_cache_key(manifest);
+    if let Ok(text) = std::fs::read_to_string(&cache_path) {
+        if let Ok(entry) = serde_json::from_str::<NestedCache>(&text) {
+            if entry.manifest_hash == manifest_hash
+                && entry.entries.len() == entry.entries_count
+            {
+                return entry.entries;
+            }
+        }
+    }
+    let computed = nested_jars(manifest, profile_dir);
+    let entry = NestedCache {
+        manifest_hash,
+        entries_count: computed.len(),
+        entries: computed.clone(),
+    };
+    if let Ok(text) = serde_json::to_string(&entry) {
+        let _ = std::fs::create_dir_all(&state_dir);
+        let _ = std::fs::write(&cache_path, text);
+    }
+    computed
+}
+
+/// Ключ кэша: путь+хеш каждого файла манифеста (то же, что подписывает сервер).
+fn manifest_cache_key(manifest: &Manifest) -> String {
+    let mut hasher = blake3::Hasher::new();
+    for file in &manifest.files {
+        hasher.update(file.path.as_bytes());
+        if let Some(object) = file.object.as_ref() {
+            hasher.update(&object.size.to_le_bytes());
+            if let Some(hash) = object.hash.as_ref() {
+                hasher.update(&hash.value);
+            }
+        }
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct NestedCache {
+    manifest_hash: String,
+    entries_count: usize,
+    entries: Vec<NestedJar>,
+}
 
 fn nested_jars(manifest: &Manifest, profile_dir: &Path) -> Vec<NestedJar> {
     let mut out: Vec<NestedJar> = Vec::new();
@@ -160,11 +236,13 @@ fn collect_nested(
     let Ok(mut archive) = zip::read::ZipArchive::new(std::io::Cursor::new(data)) else {
         return;
     };
-    let mut budget_warned = false;
     for index in 0..archive.len() {
         if *total > MAX_NESTED_TOTAL_MB * 1024 * 1024 {
-            if !budget_warned {
-                budget_warned = true;
+            // Атомарный флаг: рекурсия вглубь заходит в каждый вложенный
+            // кадр, локальный булев флаг дублировал бы warn на каждый.
+            use std::sync::atomic::{AtomicBool, Ordering};
+            static WARNED: AtomicBool = AtomicBool::new(false);
+            if !WARNED.swap(true, Ordering::Relaxed) {
                 tracing::warn!(
                     total_mb = *total / 1024 / 1024,
                     limit_mb = MAX_NESTED_TOTAL_MB,
@@ -176,7 +254,8 @@ fn collect_nested(
         let Ok(entry) = archive.by_index(index) else {
             continue;
         };
-        let Some(base) = entry.name().rsplit('/').next() else {
+        let entry_name = entry.name().to_string();
+        let Some(base) = entry_name.rsplit('/').next() else {
             continue;
         };
         if !base.ends_with(".jar") {
@@ -191,6 +270,14 @@ fn collect_nested(
         let mut buf = Vec::new();
         let mut reader = std::io::BufReader::new(entry).take(budget_left);
         if reader.read_to_end(&mut buf).is_err() {
+            continue;
+        }
+        // take() мог обрезать чтение по остатку бюджета: обрезанный хвост —
+        // не настоящий jar, и класть его хеш в J-список (агенту на сверку)
+        // значит разрешать файл, которого у подписанного мода нет.
+        // Полный остаток буфера (limit() != 0) — признак обрезки.
+        if reader.limit() == 0 {
+            tracing::warn!(path = %entry_name, "вложенный jar обрезан бюджетом — пропускаю");
             continue;
         }
         drop(reader);
@@ -212,6 +299,7 @@ fn collect_nested(
     }
 }
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct NestedJar {
     hash_hex: String,
     size: u64,

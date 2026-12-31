@@ -271,6 +271,20 @@ static int nested_verify_file(const char *path, const char *hash_hex, const char
 static void location_to_abspath(const char *decoded, char *abspath, size_t cap) {
     size_t dl = strlen(decoded);
     size_t w = 0;
+#ifdef _WIN32
+    /* Windows: file:/C:/…, file:///C:/…, ////C:/… дают 1..N ведущих слэшей
+     * перед буквой диска. Все их срезаем — иначе fopen идёт по
+     * "\C:\Users\…" (корень текущего диска) и файл «не найден».
+     * Классический POSIX-путь ("/Users/…") остаётся: там слэш один и
+     * следующего символа-буквы с ':' нет. */
+    size_t skip = 0;
+    while (skip < dl && decoded[skip] == '/') skip++;
+    if (skip > 0 && skip + 2 < dl && isalpha((unsigned char) decoded[skip])
+        && decoded[skip + 1] == ':') {
+        decoded += skip;
+        dl -= skip;
+    }
+#endif
     if (dl > 0 && decoded[0] != '/' && w + 1 < cap) {
         abspath[w++] = '/';
     }
@@ -338,18 +352,24 @@ static int nested_jar_known(const char *path) {
     }
     for (int i = 0; i < NESTED_COUNT; i++) {
         if (strtoul(NESTED_JARS[i].size_str, NULL, 10) == (unsigned long) file_size) {
-            hash_copies = realloc(hash_copies, (size_t) (cand_count + 1) * sizeof(char *));
-            size_copies = realloc(size_copies, (size_t) (cand_count + 1) * sizeof(char *));
-            if (hash_copies == NULL || size_copies == NULL) {
-                cand_count = 0;
+            // realloc в отдельную переменную: при неудаче старый указатель
+            // не теряется, и уже скопированные строки освобождаются ниже.
+            char **grown_hash = realloc(hash_copies, (size_t) (cand_count + 1) * sizeof(char *));
+            char **grown_size = realloc(size_copies, (size_t) (cand_count + 1) * sizeof(char *));
+            if (grown_hash != NULL) hash_copies = grown_hash;
+            if (grown_size != NULL) size_copies = grown_size;
+            if (grown_hash == NULL || grown_size == NULL) {
                 break;
             }
-            hash_copies[cand_count] = strdup(NESTED_JARS[i].hash_hex);
-            size_copies[cand_count] = strdup(NESTED_JARS[i].size_str);
-            if (hash_copies[cand_count] == NULL || size_copies[cand_count] == NULL) {
-                cand_count = 0;
+            char *hash_copy = strdup(NESTED_JARS[i].hash_hex);
+            char *size_copy = strdup(NESTED_JARS[i].size_str);
+            if (hash_copy == NULL || size_copy == NULL) {
+                free(hash_copy);
+                free(size_copy);
                 break;
             }
+            hash_copies[cand_count] = hash_copy;
+            size_copies[cand_count] = size_copy;
             candidates[cand_count++] = i;
         }
     }
@@ -545,18 +565,20 @@ static stack_verdict_t guard_stack_provenance(JNIEnv *jni, jvmtiEnv *jvmti,
     return STACK_TRUSTED;
 }
 
-/* Нормализация CodeSource-локации и сверка с F-списком. jrt: (образ
- * исполнения JDK) доверен всегда. Возвращает 1 — доверенная. */
-static int guard_location_trusted(const char *loc) {
-    const char *src = loc;
-    /* составные URL: jar:file:/...!/ — внутренний file: и есть файл */
+/* Разбор CodeSource-локации в общем виде для всех мест:
+ * срезает схему (jar:/union:/bundle:/file:), %XX-декодирует, отрезает
+ * маркер вложенного jar (#N!/ и !/). Возвращает decoded (оригинальный
+ * регистр, слэши как пришли) и norm (lowered, слэши /, без ведущих /).
+ * Раньше в хуке была инлайн-копия, не знавшая jar: — копии разошлись. */
+static void location_normalize(const char *loc, char *decoded, size_t decoded_cap,
+                               char *norm, size_t norm_cap) {
+    const char *src = loc != NULL ? loc : "";
     if (strncmp(src, "jar:", 4) == 0) src += 4;
     if (strncmp(src, "union:", 6) == 0) src += 6;
     else if (strncmp(src, "bundle:", 7) == 0) src += 7;
     else if (strncmp(src, "file:", 5) == 0) src += 5;
-    char decoded[4096];
     size_t dl = 0;
-    for (const char *q = src; *q != '\0' && dl + 1 < sizeof(decoded); q++) {
+    for (const char *q = src; *q != '\0' && dl + 1 < decoded_cap; q++) {
         if (*q == '#') break;                  /* union: ...jar#N!/ */
         if (*q == '%' && isxdigit((unsigned char) q[1])
                       && isxdigit((unsigned char) q[2])) {
@@ -568,6 +590,8 @@ static int guard_location_trusted(const char *loc) {
         }
     }
     decoded[dl] = '\0';
+    /* %23 декодируется в '#' уже здесь — срезаем номер jar в union-URL
+     * (...jar#166!/) ПОСЛЕ декодирования */
     char *hash = strchr(decoded, '#');
     if (hash != NULL) { dl = (size_t) (hash - decoded); decoded[dl] = '\0'; }
     char *bang = strstr(decoded, "!/");        /* вложенный jar */
@@ -575,14 +599,23 @@ static int guard_location_trusted(const char *loc) {
     while (dl > 0 && decoded[dl - 1] == '/') decoded[--dl] = '\0';
     const char *p = decoded;
     while (*p == '/') p++;
-    char norm[4096];
     size_t n = strlen(p);
+    if (n >= norm_cap) n = norm_cap - 1;
     for (size_t i = 0; i < n; i++) {
         char c = p[i];
         norm[i] = (c == '/' || c == '\\') ? '/' : (char) tolower((unsigned char) c);
     }
     norm[n] = '\0';
+}
+
+/* Нормализация CodeSource-локации и сверка с F-списком. jrt: (образ
+ * исполнения JDK) доверен всегда. Возвращает 1 — доверенная. */
+static int guard_location_trusted(const char *loc) {
+    char decoded[4096];
+    char norm[4096];
+    location_normalize(loc, decoded, sizeof(decoded), norm, sizeof(norm));
     if (strncmp(norm, "jrt:", 4) == 0) return 1;
+    size_t n = strlen(norm);
     /* под локом: reader-поток может делать realloc TRUSTED_FILES/JARS —
      * чтение без лока = use-after-free */
     int trusted_hit = 0;
@@ -885,45 +918,13 @@ guard_class_hook(jvmtiEnv *jvmti, JNIEnv *jni, jclass class_being_redefined,
                 return;
             }
             if (loc != NULL) {
-                /* Нормализация локации: union:/bundle:/file: → файл,
-                 * %XX-декодирование, срез маркера вложенного jar (#N!/).
-                 * Без этого классы модлаунчера и jar-in-jar не совпадают
-                 * с F-списком. */
-                const char *src = loc;
-                if (strncmp(src, "union:", 6) == 0) src += 6;
-                else if (strncmp(src, "bundle:", 7) == 0) src += 7;
-                else if (strncmp(src, "file:", 5) == 0) src += 5;
+                /* Та же нормализация, что в guard_location_trusted: одна
+                 * функция на оба места — копии расходились (инлайн не знал
+                 * jar:), однажды это стало бы ложным инцидентом. */
                 char decoded[4096];
-                size_t dl = 0;
-                for (const char *q = src; *q != '\0' && dl + 1 < sizeof(decoded); q++) {
-                    if (*q == '#') break;              /* union: ...jar#N!/ */
-                    if (*q == '%' && isxdigit((unsigned char) q[1])
-                                  && isxdigit((unsigned char) q[2])) {
-                        char hex[3] = { q[1], q[2], '\0' };
-                        decoded[dl++] = (char) strtol(hex, NULL, 16);
-                        q += 2;
-                    } else {
-                        decoded[dl++] = *q;
-                    }
-                }
-                decoded[dl] = '\0';
-                /* %23 декодируется в '#' уже здесь — срезаем номер jar
-                 * в union-URL (...jar#166!/) ПОСЛЕ декодирования */
-                char *hash = strchr(decoded, '#');
-                if (hash != NULL) { dl = (size_t) (hash - decoded); decoded[dl] = '\0'; }
-                char *bang = strstr(decoded, "!/");    /* вложенный jar */
-                if (bang != NULL) { dl = (size_t) (bang - decoded); decoded[dl] = '\0'; }
-                while (dl > 0 && decoded[dl - 1] == '/') decoded[--dl] = '\0';
-                const char *p = decoded;
-                while (*p == '/') p++;
                 char norm[4096];
-                size_t n = strlen(p);
-                if (n >= sizeof(norm)) n = sizeof(norm) - 1;
-                for (size_t i = 0; i < n; i++) {
-                    char c = p[i];
-                    norm[i] = (c == '/' || c == '\\') ? '/' : (char) tolower((unsigned char) c);
-                }
-                norm[n] = '\0';
+                location_normalize(loc, decoded, sizeof(decoded), norm, sizeof(norm));
+                size_t n = strlen(norm);
                 /* сверка по хвосту: CodeSource абсолютный путь, список
                  * из лаунчера тоже; нормализация слэшей/регистра выше */
                 int ok = 0;
@@ -951,7 +952,23 @@ guard_class_hook(jvmtiEnv *jvmti, JNIEnv *jni, jclass class_being_redefined,
                 if (ok) {
                     (*GUARD_JVMTI)->SetTag(GUARD_JVMTI, loader, TAG_TRUSTED);
                 } else {
-                    guard_stop(jni, name, "file-outside-manifest");
+                    /* Виновник в reason: без пути оператор получал только
+                     * «file-outside-manifest» и гадал, чей это файл.
+                     * Локацию прижимаем к хвосту (важнее конец пути) и
+                     * ограничиваем длину — reason уходит в строку EV
+                     * (буфер 1400 байт) и в stderr. */
+                    char reason[769];
+                    const char *shown = (loc != NULL) ? loc : "";
+                    size_t shown_len = strlen(shown);
+                    const char *tail = shown;
+                    const char *ellipsis = "";
+                    if (shown_len > 640) {
+                        tail = shown + (shown_len - 640);
+                        ellipsis = "...";
+                    }
+                    snprintf(reason, sizeof(reason),
+                             "file-outside-manifest loc=%s%s", ellipsis, tail);
+                    guard_stop(jni, name, reason);
                 }
                 (*jni)->ReleaseStringUTFChars(jni, location, loc);
             }

@@ -1204,13 +1204,21 @@ pub async fn report_crash(
     session: u64,
 ) -> Result<String, String> {
     let _operation = state.auth.operation.lock().await;
-    let log = {
+    let mut log = {
         let log = console::lock(&state.game_log);
         if log.session() != session {
             return Err("Журнал этой игры уже сменился новым запуском".into());
         }
         log.tail_text(crate::setup::REPORT_LOG_BYTES)
     };
+    // Журнал сторожа (%TEMP%/laminara-guard.log) — самый информативный
+    // источник при инциденте: локации, хуки, недоверенные кадры. В past
+    // он никуда не попадал; добавляем хвост в crash-репорт.
+    let guard_log = laminara_core::launch::guard::log_tail(crate::setup::REPORT_LOG_BYTES);
+    if !guard_log.is_empty() {
+        log.push_str("\n--- laminara-guard.log ---\n");
+        log.push_str(&guard_log);
+    }
     state
         .core
         .report_crash(build, build_version, loader, exit_code, log)

@@ -78,6 +78,17 @@ fn deploy_guard() {
         .join("../guard-agent");
 
     let mut build = cc::Build::new();
+    // Версия сторожа — та же, что у лаунчера: инциденты и HELLO пишут
+    // v=<версия>, по ней видно, какой бинарь сторожа реально у игрока
+    // (раньше всегда было «dev»).
+    let guard_version = std::fs::read_to_string("../../VERSION")
+        .map(|text| text.trim().to_string())
+        .ok()
+        .filter(|text| !text.is_empty())
+        .unwrap_or_else(|| {
+            std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "dev".into())
+        });
+    let guard_version_quoted = format!("\"{guard_version}\"");
     // blake3 portable-режим: SIMD-реализации (sse2/sse41/avx/avx512 + их asm,
     // на arm64 — neon) не собираются через cc кросс-тулчейнами, а скорость
     // сторожу не нужна — файлы маленькие, проверки редкие. Флаги отключают
@@ -94,6 +105,7 @@ fn deploy_guard() {
         .define("BLAKE3_NO_AVX2", None)
         .define("BLAKE3_NO_AVX512", None)
         .define("BLAKE3_USE_NEON", "0")
+        .define("GUARD_VERSION", Some(guard_version_quoted.as_str()))
         .warnings(false)
         .opt_level(2);
     build.compile("laminara_guard");
